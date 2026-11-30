@@ -65,6 +65,7 @@ import {
   previousOnboardingStep,
 } from "@liveagent/ui/lib/onboarding/onboardingState";
 import { cn } from "@liveagent/ui/lib/shared/utils";
+import { describeModelDiscoveryError } from "@liveagent/ui/pages/settings/modelDiscoveryError";
 import { ModelPicker, type ModelPickerOption } from "@liveagent/ui/pages/settings/modelPicker";
 import { ProviderModal } from "@liveagent/ui/pages/settings/ProviderModal";
 import { ProviderBrandIcon } from "@liveagent/ui/pages/settings/ProviderPresentation";
@@ -323,7 +324,7 @@ function ModelStep(props: Pick<OnboardingDialogProps, "settings" | "setSettings"
       });
     } catch (error) {
       if (generation !== testGeneration.current) return;
-      setTest({ phase: "failed", error: error instanceof Error ? error.message : String(error) });
+      setTest({ phase: "failed", error: describeModelDiscoveryError(error, t) });
     }
   };
 
@@ -779,7 +780,19 @@ export function OnboardingDialog(props: OnboardingDialogProps) {
           </Button>
           <div className="flex items-center gap-2">
             {previous ? (
-              <Button type="button" variant="outline" size="sm" onClick={() => setStep(previous)}>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  // Back unmounts on the first step: move focus to Continue first so
+                  // the dialog does not fall back to focusing its own container.
+                  if (!previousOnboardingStep(steps, previous)) {
+                    document.querySelector<HTMLElement>('[data-testid="onboarding-next"]')?.focus();
+                  }
+                  setStep(previous);
+                }}
+              >
                 {t("onboarding.back")}
               </Button>
             ) : null}

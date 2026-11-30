@@ -73,6 +73,7 @@ import {
 import type { ConversationMentionReference } from "@liveagent/ui/lib/chat/mentionReferences";
 import { nextComposerPermissionMode } from "@liveagent/ui/lib/chat/permissionModes";
 import { readSendShortcut } from "@liveagent/ui/lib/chat/sendShortcut";
+import { useConversationMentions } from "@liveagent/ui/lib/chat/useConversationMentions";
 import {
   clearActiveWorkspacePathDrag,
   getActiveWorkspacePathDrag,
@@ -116,6 +117,7 @@ import {
 } from "../../lib/chat/uploadedImagePreview";
 import type { PendingUploadedFile } from "../../lib/chat/uploadTypes";
 import { useComposerShortcuts } from "../../lib/shortcuts/useComposerShortcuts";
+import { draftHasClarifiableText, prefersReducedMotion } from "./chatComposerBarUtils";
 import { useComposerStt } from "./useComposerStt";
 
 function useComposerUploadedImagePreview(
@@ -237,18 +239,6 @@ const MODE_CYCLE_NOTICE_MS = 1500;
 const unavailableClarifyTurn: RunClarifyTurn = () =>
   Promise.reject(new Error("runClarifyTurn is not provided"));
 
-/** 可澄清文本 = 草稿中存在非空白纯文本段。提及/附件 token 与大段粘贴不算：
- * 澄清的输入是用户写的提示词文本，只有 chip/附件时按钮应禁用而非点击空转。
- * 只在事件处理器里调用（读 DOM），渲染路径零调用。 */
-function draftHasClarifiableText(composer: MentionComposerHandle | null): boolean {
-  return (
-    composer
-      ?.getDraft()
-      .segments.some((segment) => segment.type === "text" && segment.text.trim().length > 0) ??
-    false
-  );
-}
-
 /** 用量环实时读数订阅源（getContextUsageTokens 必须对同一底层状态返回稳定值）。 */
 export type ContextUsageTokensSource = {
   subscribe: (listener: () => void) => () => void;
@@ -285,13 +275,6 @@ function ComposerContextUsageRing(props: {
   );
 }
 
-function prefersReducedMotion() {
-  return (
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
-}
-
 export type ChatComposerBarProps = {
   surface: "desktop" | "web";
   /** Web surface that owns the measured composer-height CSS variable. */
@@ -301,6 +284,11 @@ export type ChatComposerBarProps = {
   isSending: boolean;
   isUploadingFiles: boolean;
   isInputDisabled: boolean;
+  /**
+   * Set while sending is impossible but typing is fine (e.g. the host is
+   * reconnecting): the send button is disabled and announces this reason.
+   */
+  sendBlockedReason?: string | null;
   sttProvider?: SttProviderId | null;
   sttProviderConfigured?: boolean;
   sttTransport?: SttTransport;
@@ -320,6 +308,11 @@ export type ChatComposerBarProps = {
   mentionableConversations?: MentionComposerConversation[];
   /** Searches all persisted conversations beyond the sidebar's loaded page. */
   searchMentionableConversations?: (query: string) => Promise<MentionComposerConversation[]>;
+  /**
+   * 后端能读取被引用的会话（K-brain capability conversation_references）。缺省 false：
+   * “@ → 会话”、粘贴和拖入的会话引用都按不可用处理。
+   */
+  conversationReferencesSupported?: boolean;
   /** @ 弹层的应用候选（computer use 目标）；由宿主门控，缺省不显示。 */
   mentionApps?: MentionComposerApp[];
   /** “/”指令宿主；缺省时输入框只有 Skill 弹层，没有指令。 */
@@ -437,6 +430,7 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
     isSending,
     isUploadingFiles,
     isInputDisabled,
+    sendBlockedReason = null,
     sttProvider = null,
     sttProviderConfigured,
     sttTransport,
@@ -446,8 +440,6 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
     inputPlaceholder,
     workdir,
     enabledSkills,
-    mentionableConversations = [],
-    searchMentionableConversations,
     mentionApps,
     commandHost,
     executionMode,
@@ -597,6 +589,7 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
   const isAgentMode = isAgentExecutionMode(executionMode);
   const uploadDisabled =
     isInputDisabled || stt.active || isUploadingFiles || !isAgentMode || !workdir;
+  const conversationMentions = useConversationMentions(props, isAgentMode);
   const controlsDisabled = isInputDisabled || stt.active;
   // /model 无参数时打开模型弹层：弹层开关在这里受控，宿主没提供
   // openModelPicker 时由本组件补上。
@@ -655,12 +648,14 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
     focusComposer: () => composerRef.current?.focus(),
     openModelPicker: modelPickerAvailable ? () => setModelPickerOpen(true) : undefined,
   });
-  const canDropConversationReference = isAgentMode && !controlsDisabled && !hidden;
+  const canDropConversationReference = conversationMentions.enabled && !controlsDisabled && !hidden;
   // "+"菜单不只有上传:plan 开关不依赖 workdir/上传状态,菜单触发键只按
   // 最宽松的可用项禁用,各菜单项再单独按自身前置条件禁用。
   const composerAddMenuDisabled = isAgentMode ? controlsDisabled : uploadDisabled;
   const hasSendableDraft = !composerIsEmpty || pendingUploadedFiles.length > 0;
-  const sendDisabled = isInputDisabled || stt.active || isUploadingFiles || !hasSendableDraft;
+  const sendBlocked = Boolean(sendBlockedReason);
+  const sendDisabled =
+    isInputDisabled || sendBlocked || stt.active || isUploadingFiles || !hasSendableDraft;
   const canQueueDraftWhileSending = isSending && !sendDisabled;
   // Mirrors the editor's send key preference; while a run streams the same
   // button stops it, and Esc does too (useEscapeToStopRun below).
@@ -669,7 +664,7 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
     ? t("chat.queue.addToQueue")
     : isSending
       ? t("chat.stopGeneration")
-      : t("chat.sendMessage");
+      : sendBlockedReason || t("chat.sendMessage");
   // Esc stops the run; open popups, the expanded composer and a pending
   // approval keep the key first (see escapeStopRun.ts for the precedence).
   useEscapeToStopRun({
@@ -1181,11 +1176,13 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
   const handleComposerSend = useCallback(() => {
     // 澄清进行中禁发：避免把半成品草稿发出去（设计文档「交互」）。
     if (clarifyOpen) return;
+    // Enter must not clear a draft the host cannot deliver right now.
+    if (sendBlockedReason) return;
     // 以已注册指令开头的草稿改走指令执行（发送按钮路径；Enter 在输入框内已拦截）。
     if (composerRef.current?.runCommandDraft()) return;
     setComposerExpanded(false);
     onSend();
-  }, [clarifyOpen, composerRef, onSend, setComposerExpanded]);
+  }, [clarifyOpen, composerRef, onSend, sendBlockedReason, setComposerExpanded]);
 
   useEffect(() => {
     const editor = glassCardRef.current?.querySelector<HTMLElement>(".mention-composer");
@@ -1744,15 +1741,9 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
                 disabled={isInputDisabled || stt.active}
                 workdir={workdir}
                 enabledSkills={enabledSkills}
-                conversationMentionsEnabled={isAgentExecutionMode(executionMode)}
-                conversations={
-                  isAgentExecutionMode(executionMode)
-                    ? mentionableConversations.filter((item) => item.id !== conversationId)
-                    : []
-                }
-                searchConversations={
-                  isAgentExecutionMode(executionMode) ? searchMentionableConversations : undefined
-                }
+                conversationMentionsEnabled={conversationMentions.enabled}
+                conversations={conversationMentions.conversations}
+                searchConversations={conversationMentions.search}
                 currentConversationId={conversationId}
                 mentionApps={mentionApps}
                 commandHost={effectiveCommandHost}
@@ -2012,7 +2003,7 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
               "gap-2 bg-muted px-3 py-1",
             )}
           >
-            <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
+            <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-clip">
               {/* The mode notice floats over the controls beside the picker
                   instead of pushing them out of a narrow deck. */}
               <span className="relative flex shrink-0 items-center">

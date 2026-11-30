@@ -7,8 +7,9 @@ import {
 import { useLocale } from "@liveagent/ui/i18n/index";
 import type { ToolTraceItem } from "@liveagent/ui/lib/chat/assistantBubbleAdapter";
 import type { ChatFileLink } from "@liveagent/ui/lib/chat/chatFileLinks";
+import { isPermissionDeniedToolResult } from "@liveagent/ui/lib/chat/toolPermissionDenied";
 import { cn } from "@liveagent/ui/lib/shared/utils";
-import { Fragment, memo, type ReactNode, useMemo } from "react";
+import { memo, useMemo } from "react";
 import {
   AppWindow,
   Bot,
@@ -42,9 +43,7 @@ import {
   type ToolActivityCategory,
 } from "./assistantBubbleUtils";
 import { getConciseToolTarget } from "./conciseToolTarget";
-import { ThinkingDisclosure } from "./ThinkingDisclosure";
 import { areToolTraceItemsEqual, MemoToolCallItem } from "./ToolCallItem";
-import type { WorkTraceReasoningSlot } from "./workTraceDisplay";
 
 function getToolGroupCounts(items: ToolTraceItem[], runningToolCallIds: string[]) {
   const runningIds = new Set(runningToolCallIds);
@@ -52,6 +51,7 @@ function getToolGroupCounts(items: ToolTraceItem[], runningToolCallIds: string[]
   let failed = 0;
   let completed = 0;
   let waiting = 0;
+  let denied = 0;
 
   for (const item of items) {
     if (item.toolCall.id && runningIds.has(item.toolCall.id)) {
@@ -60,6 +60,11 @@ function getToolGroupCounts(items: ToolTraceItem[], runningToolCallIds: string[]
     }
     if (!item.toolResult) {
       waiting += 1;
+      continue;
+    }
+    // A call the user denied never ran: it neither failed nor completed.
+    if (isPermissionDeniedToolResult(item.toolResult)) {
+      denied += 1;
       continue;
     }
     // A shell command that exited non-zero or timed out failed even when the
@@ -72,7 +77,7 @@ function getToolGroupCounts(items: ToolTraceItem[], runningToolCallIds: string[]
     completed += 1;
   }
 
-  return { running, failed, completed, waiting };
+  return { running, failed, completed, waiting, denied };
 }
 
 export function getToolBatchCounts(items: ToolTraceItem[]) {
@@ -164,15 +169,6 @@ function ToolTraceGroupInner(props: {
    * already says a tool is running, so the header drops its own running status.
    */
   showTurnStatus?: boolean;
-  /**
-   * Reasoning that happened between (and around) these calls, folded into the
-   * batch in chronological order instead of splitting it into separate rows.
-   */
-  reasoning?: WorkTraceReasoningSlot[];
-  /** Key of the reasoning segment that is still streaming, if any. */
-  activeReasoningKey?: string | null;
-  renderMode?: "streaming" | "static";
-  workdir?: string;
 }) {
   const {
     items,
@@ -182,10 +178,6 @@ function ToolTraceGroupInner(props: {
     redactToolContent = false,
     onOpenFileLink,
     showTurnStatus = false,
-    reasoning = EMPTY_REASONING,
-    activeReasoningKey = null,
-    renderMode,
-    workdir,
   } = props;
   const { locale, t } = useLocale();
   const detailedProgress = useDetailedProgress();
@@ -193,7 +185,13 @@ function ToolTraceGroupInner(props: {
     () => getToolGroupCounts(items, runningToolCallIds),
     [items, runningToolCallIds],
   );
-  const batchCounts = useMemo(() => getToolBatchCounts(items), [items]);
+  // Denied calls did nothing, so the batch is named after the calls that ran; a batch
+  // of denied calls only reads "Denied".
+  const deniedOnly = counts.denied > 0 && counts.denied === items.length;
+  const batchCounts = useMemo(() => {
+    const ran = items.filter((item) => !isPermissionDeniedToolResult(item.toolResult));
+    return getToolBatchCounts(ran.length > 0 ? ran : items);
+  }, [items]);
   const activeCategories = useMemo(
     () => getActiveToolCategories(items, runningToolCallIds),
     [items, runningToolCallIds],
@@ -224,20 +222,24 @@ function ToolTraceGroupInner(props: {
           : `${counts.running} ${t("chat.tool.running")}`
         : counts.waiting > 0
           ? `${counts.waiting} ${t("chat.tool.waiting")}`
-          : t("chat.tool.success");
+          : counts.denied > 0 && !deniedOnly
+            ? `${counts.denied} ${t("chat.tool.denied")}`
+            : t("chat.tool.success");
 
   // A category with a call still running reads in the present tense ("正在运行命令"),
   // and switches to the past tense once its calls are done. Calls without a result
   // that are not running belong to a settled or interrupted turn, so they read as past.
   // 中文标签之间没有天然的词边界（"读取了文件运行了命令"会黏成一句），
   // 用全角竖线分隔；全角字符自带留白，两侧不再加空格。
-  const countLabel = batchCounts
-    .map(({ category }) =>
-      activeCategories.has(category)
-        ? t(`chat.tool.batch.${category}.running`)
-        : t(`chat.tool.batch.${category}`),
-    )
-    .join(locale === "zh-CN" ? "｜" : " | ");
+  const countLabel = deniedOnly
+    ? t("chat.tool.denied")
+    : batchCounts
+        .map(({ category }) =>
+          activeCategories.has(category)
+            ? t(`chat.tool.batch.${category}.running`)
+            : t(`chat.tool.batch.${category}`),
+        )
+        .join(locale === "zh-CN" ? "｜" : " | ");
   // Collapsed, the header stands in for the batch: it names the call that is running
   // and carries the batch status. Expanded, every call shows its own row with its
   // running or failed status, so the header only labels the batch; repeating the
@@ -254,22 +256,10 @@ function ToolTraceGroupInner(props: {
     statusLabel !== null &&
     (open
       ? counts.failed === 0 && counts.running === 0 && counts.waiting > 0
-      : counts.failed > 0 || counts.running > 0 || counts.waiting > 0);
-  const visibleReasoning = redactToolContent ? EMPTY_REASONING : reasoning;
-  const renderReasoningBefore = (index: number): ReactNode =>
-    visibleReasoning
-      .filter((slot) => slot.beforeIndex === index)
-      .map((slot) => (
-        <ThinkingDisclosure
-          key={slot.key}
-          segments={slot.segments}
-          activeKey={activeReasoningKey}
-          renderMode={renderMode}
-          readOnly={readOnly}
-          workdir={workdir}
-          onOpenFileLink={onOpenFileLink}
-        />
-      ));
+      : counts.failed > 0 ||
+        counts.running > 0 ||
+        counts.waiting > 0 ||
+        (counts.denied > 0 && !deniedOnly));
   const BatchIcon =
     TOOL_BATCH_ICONS[runningActivity?.category ?? batchCounts[0]?.category ?? "other"];
 
@@ -319,51 +309,24 @@ function ToolTraceGroupInner(props: {
               )}
             >
               {items.map((item, index) => (
-                <Fragment key={getToolTraceKey(item, index)}>
-                  {renderReasoningBefore(index)}
-                  <MemoToolCallItem
-                    item={item}
-                    readOnly={readOnly}
-                    redactToolContent={redactToolContent}
-                    onOpenFileLink={onOpenFileLink}
-                    compactChip
-                    isRunning={Boolean(
-                      item.toolCall.id && runningToolCallIds.includes(item.toolCall.id),
-                    )}
-                  />
-                </Fragment>
+                <MemoToolCallItem
+                  key={getToolTraceKey(item, index)}
+                  item={item}
+                  readOnly={readOnly}
+                  redactToolContent={redactToolContent}
+                  onOpenFileLink={onOpenFileLink}
+                  compactChip
+                  isRunning={Boolean(
+                    item.toolCall.id && runningToolCallIds.includes(item.toolCall.id),
+                  )}
+                />
               ))}
-              {renderReasoningBefore(items.length)}
             </div>
           </div>
         )}
       </LazyCollapse>
     </div>
   );
-}
-
-const EMPTY_REASONING: WorkTraceReasoningSlot[] = [];
-
-function areReasoningSlotsEqual(
-  previous: WorkTraceReasoningSlot[] = EMPTY_REASONING,
-  next: WorkTraceReasoningSlot[] = EMPTY_REASONING,
-) {
-  if (previous === next) return true;
-  if (previous.length !== next.length) return false;
-  return previous.every((slot, index) => {
-    const other = next[index];
-    return (
-      other !== undefined &&
-      slot.key === other.key &&
-      slot.beforeIndex === other.beforeIndex &&
-      slot.segments.length === other.segments.length &&
-      slot.segments.every(
-        (segment, segmentIndex) =>
-          segment.key === other.segments[segmentIndex]?.key &&
-          segment.text === other.segments[segmentIndex]?.text,
-      )
-    );
-  });
 }
 
 function areRunningIdsEqual(previous?: string[], next?: string[]) {
@@ -383,10 +346,6 @@ export const ToolTraceGroup = memo(
     previous.showTurnStatus === next.showTurnStatus &&
     previous.live === next.live &&
     previous.onOpenFileLink === next.onOpenFileLink &&
-    previous.activeReasoningKey === next.activeReasoningKey &&
-    previous.renderMode === next.renderMode &&
-    previous.workdir === next.workdir &&
-    areReasoningSlotsEqual(previous.reasoning, next.reasoning) &&
     previous.items.length === next.items.length &&
     previous.items.every(
       (item, index) =>

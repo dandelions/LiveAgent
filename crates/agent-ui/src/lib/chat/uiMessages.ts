@@ -27,6 +27,7 @@ import {
   EXIT_PLAN_MODE_APPROVED_ARG,
   EXIT_PLAN_MODE_PENDING_ARG,
 } from "@liveagent/ui/lib/chat/planMode";
+import type { RoundMeta } from "@liveagent/ui/lib/chat/roundMeta";
 import {
   TOOL_APPROVAL_ALLOW_SESSION_ARG,
   TOOL_APPROVAL_DEADLINE_ARG,
@@ -69,8 +70,7 @@ export type ToolTraceItem = {
 export type UiRoundContentBlock =
   | {
       kind: "thinking";
-      // Stable render key: assigned when the block is created and never
-      // shifted by later inserts, unlike an array index.
+      // Stable render key, assigned at creation (unlike an array index).
       id: string;
       text: string;
       // OpenAI Responses 重放的 reasoning item 估算；UI 仍只渲染 text 摘要。
@@ -93,16 +93,7 @@ export type UiRoundContentBlock =
 export type UiRound = {
   round: number;
   blocks: UiRoundContentBlock[];
-  meta?: {
-    provider?: string;
-    model?: string;
-    api?: string;
-    stopReason?: string;
-    usage?: Usage;
-    contextRelevant?: boolean;
-    /** Leading blocks a mid-run usage report already covers (see contextUsage). */
-    usageBlockCount?: number;
-  };
+  meta?: RoundMeta;
 };
 
 export type UiMessage = {
@@ -850,12 +841,6 @@ function redactMcpManagerArgsForDisplay(args: Record<string, unknown>) {
     }
   }
   return out;
-}
-
-export function previewText(input: string, maxChars = 1200) {
-  const text = input || "";
-  if (text.length <= maxChars) return text;
-  return `${text.slice(0, maxChars)}\n...（已截断预览，len=${text.length}）...`;
 }
 
 // Deterministic next id for a text-like block: one more than the highest

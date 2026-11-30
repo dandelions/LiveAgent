@@ -37,6 +37,7 @@ import {
   upsertToolCallToRound,
 } from "../../../lib/chat/messages/uiMessages";
 import { createKBrainClient } from "../../../lib/kbrain/client";
+import { kbrainReferencedConversations } from "../../../lib/kbrain/conversationReferences";
 import { settleGoalAfterTurn } from "../../../lib/kbrain/goalSettle";
 import {
   publishGoalState,
@@ -47,6 +48,7 @@ import { mergeUnacceptedKBrainInputs, protectKBrainInput } from "../../../lib/kb
 import { getKBrainSessionId } from "../../../lib/kbrain/mapping";
 import { kbrainRunMcpServerIds } from "../../../lib/kbrain/mcp";
 import { isKBrainHtmlPreviewsPreferred } from "../../../lib/kbrain/sandboxedUiPreferences";
+import { kbrainPromptText } from "../../../lib/kbrain/sessionTitle";
 import { canonicalKBrainToolPolicies } from "../../../lib/kbrain/toolPolicies";
 import { type KBrainPermissionAutoResolved, runKBrainTurn } from "../../../lib/kbrain/turn";
 import type {
@@ -55,6 +57,7 @@ import type {
   KBrainQuestionRequest,
   KBrainRunOptions,
 } from "../../../lib/kbrain/types";
+import { restoreUnpersistedReply } from "../../../lib/kbrain/unpersistedReply";
 import {
   resolveUploadStagingRoot,
   withUploadStagingRoot,
@@ -108,6 +111,10 @@ export function canonicalRunOptions(params: Params, uploadsRoot?: string): KBrai
   const reasoning = params.runtime.reasoning;
   const sandbox = agentMode ? resolveKBrainRunSandbox(safety) : undefined;
   const mcpServerIds = agentMode ? kbrainRunMcpServerIds(params.mcpServerIds) : undefined;
+  // The client drops referenced_conversations unless the backend advertises the capability.
+  const referencedConversations = agentMode
+    ? kbrainReferencedConversations(params.referencedConversations, params.conversationId)
+    : [];
   return {
     mode: agentMode ? "agent" : "chat",
     ...(reasoning ? { reasoning } : {}),
@@ -121,6 +128,9 @@ export function canonicalRunOptions(params: Params, uploadsRoot?: string): KBrai
     ...(sandbox ? { sandbox } : {}),
     ...(Object.keys(policies).length ? { tools: { policies } } : {}),
     ...(mcpServerIds ? { mcp_server_ids: mcpServerIds } : {}),
+    ...(referencedConversations.length
+      ? { referenced_conversations: referencedConversations }
+      : {}),
     ...(agentMode && params.planModeEnabled !== undefined
       ? { plan_mode_enabled: params.planModeEnabled }
       : {}),
@@ -151,13 +161,7 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
     includeUploadedFilesMetadata: true,
   });
   const user = context.messages.filter((message) => message.role === "user").at(-1);
-  const prompt =
-    typeof user?.content === "string"
-      ? user.content
-      : (user?.content ?? [])
-          .filter((part) => part.type === "text")
-          .map((part) => part.text)
-          .join("");
+  const prompt = kbrainPromptText(user);
   const results = new Map<string, ToolResultMessage>();
   const calls = new Map<string, ToolCall>();
   const callRounds = new Map<string, number>();
@@ -645,12 +649,17 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
         ...results.values(),
       ]);
       // Cancelled/failed runs can also commit messages and background-task results.
-      // Replace from authority rather than appending replayed messages a second time.
+      // Replace from authority rather than appending replayed messages a second time,
+      // keeping the partial or stopped reply K-brain does not store.
       try {
-        const history = await getKBrainHistoryWindow(params.conversationId);
+        const restored = restoreUnpersistedReply(
+          await getKBrainHistoryWindow(params.conversationId),
+          projected,
+        );
+        // A stopped reply with no stored message is added back by the merge.
         state = mergeUnacceptedKBrainInputs(
           params.conversationId,
-          buildConversationStateFromWindow(history),
+          buildConversationStateFromWindow(restored.window),
         );
       } catch (error) {
         gatewayBridgeEvents.emitError(

@@ -68,6 +68,13 @@ export type KBrainContentBlock = {
   mime_type?: string;
 };
 
+/** `error_detail` of `run.failed` and of a saved failure message. */
+type KBrainErrorDetail = {
+  kind: string;
+  upstream_status?: number;
+  provider_message?: string;
+};
+
 export type KBrainMessage = {
   id?: string;
   role: "system" | "developer" | "user" | "assistant" | "tool";
@@ -80,6 +87,12 @@ export type KBrainMessage = {
   usage?: KBrainUsage;
   hosted_search?: KBrainHostedSearch[];
   stop_reason?: string;
+  /** A reply saved when its stream failed mid-way (stop_reason "error"): the failure. */
+  error?: string;
+  /** Structured classification of a failed run (newer backends; snake_case as sent). */
+  error_detail?: KBrainErrorDetail;
+  /** "shutdown" when the backend stopped the turn while shutting down. */
+  cancel_reason?: string;
   created_at?: string;
   /** "background" on a user-role notice K-brain delivered on its own (a wait result, a process exit). */
   origin?: string;
@@ -393,6 +406,16 @@ export type KBrainUpdateSessionRequest = {
   archived?: boolean;
 };
 
+/** One entry of run option referenced_conversations. */
+export type KBrainReferencedConversation = {
+  /** LiveAgent's local conversation id, as used in the prompt's conversation: link. */
+  id: string;
+  /** The referenced conversation's K-brain session id. */
+  session_id: string;
+  /** At most 240 characters. */
+  title: string;
+};
+
 export type KBrainRunOptions = {
   reasoning?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   mode?: "chat" | "agent";
@@ -418,6 +441,12 @@ export type KBrainRunOptions = {
    * Sent only when K-brain advertises capability html_previews.
    */
   html_previews?: boolean;
+  /**
+   * Earlier conversations the prompt references (`[conversation: title](conversation:<id>)`);
+   * K-brain offers the read-only `ReadConversation` tool for them in this run. At most 3.
+   * Sent only when K-brain advertises capability conversation_references.
+   */
+  referenced_conversations?: KBrainReferencedConversation[];
   /**
    * MCP servers K-brain may offer in this run. Omitted means K-brain's saved
    * selection (or every enabled server); an empty list means the same, so "no

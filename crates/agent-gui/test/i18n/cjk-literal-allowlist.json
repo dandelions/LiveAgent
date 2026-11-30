@@ -427,14 +427,6 @@
       ]
     },
     {
-      "file": "crates/agent-gateway/web/src/app/hooks/useGatewaySession.ts",
-      "reason": "Untranslated error or status text in a .ts module that reaches the interface; predates .ts scanning. Move to i18n.",
-      "literals": [
-        "Access Token 验证失败。",
-        "请输入 Access Token。"
-      ]
-    },
-    {
       "file": "crates/agent-gateway/web/src/app/hooks/useGatewaySettingsSync.ts",
       "reason": "Untranslated error or status text in a .ts module that reaches the interface; predates .ts scanning. Move to i18n.",
       "literals": [
@@ -501,26 +493,10 @@
       ]
     },
     {
-      "file": "crates/agent-gateway/web/src/lib/gatewayAuth.ts",
-      "reason": "Untranslated error or status text in a .ts module that reaches the interface; predates .ts scanning. Move to i18n.",
-      "literals": [
-        "Access Token 错误，请检查后重试。",
-        "请输入 Access Token。",
-        "Access Token 验证失败。"
-      ]
-    },
-    {
       "file": "crates/agent-gateway/web/src/lib/gatewaySocketRpc.ts",
       "reason": "Untranslated error or status text in a .ts module that reaches the interface; predates .ts scanning. Move to i18n.",
       "literals": [
         "SSH 设置已在另一端更新，已刷新为最新状态，请重新提交。"
-      ]
-    },
-    {
-      "file": "crates/agent-gateway/web/src/lib/gatewaySocketTransport.ts",
-      "reason": "Untranslated error or status text in a .ts module that reaches the interface; predates .ts scanning. Move to i18n.",
-      "literals": [
-        "Gateway 正在重新连接..."
       ]
     },
     {
@@ -638,44 +614,6 @@
       "reason": "Untranslated error or status text in a .ts module that reaches the interface; predates .ts scanning. Move to i18n.",
       "literals": [
         "该会话上一轮仍在运行，已等待 3 分钟仍未结束。请点击停止按钮结束当前任务后重新发送，或稍后再试。"
-      ]
-    },
-    {
-      "file": "crates/agent-gui/src/lib/startup/render.ts",
-      "reason": "Startup and migration screen text rendered by a .ts module; predates .ts scanning. Move to i18n.",
-      "literals": [
-        "等待检查",
-        "正在读取旧数据",
-        "正在整理会话",
-        "正在导入会话",
-        "已处理当前会话",
-        "检查与迁移结束",
-        "读取未完成，请进入应用后查看",
-        "正在连接本地服务",
-        "正在检查旧版数据",
-        "正在迁移旧版会话",
-        "正在准备主界面",
-        "启动未完成",
-        "首次升级需要整理历史数据，数据较多时可能需要一些时间。",
-        "即将打开工作区…",
-        "正在准备启动环境…",
-        "已处理",
-        "条 · 本次迁移",
-        "· 已迁移",
-        "· 跳过",
-        "· 问题",
-        "· 当前步骤",
-        "秒",
-        "旧版会话",
-        "其他历史会话",
-        "已等待",
-        "当前步骤耗时较长。可以跳过直接进入应用，未完成的迁移会在后台继续；也可以重启本地服务后重试。",
-        "当前步骤耗时较长，仍在等待处理结果。",
-        "重启本地服务并重试",
-        "LiveAgent 启动进度",
-        "重试",
-        "跳过，进入应用",
-        "本地服务或数据准备未能完成，请重试。若仍失败，请查看诊断日志。"
       ]
     },
     {
@@ -869,9 +807,7 @@
         "...（展示已截断，超出参数显示预算）",
         "...（已截断，len=",
         "）",
-        "...（len=",
-        "...（已截断预览，len=",
-        "）..."
+        "...（len="
       ]
     },
     {

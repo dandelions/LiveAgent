@@ -8,6 +8,7 @@ import {
   type McpElicitationContent,
   type McpElicitationSubmitOutcome,
 } from "@liveagent/ui/lib/chat/mcpElicitation";
+import { KBRAIN_CONVERSATION_REFERENCES_CAPABILITY } from "@liveagent/ui/lib/chat/mentionReferences";
 import {
   hasFrozenCapability,
   type KBrainHealth,
@@ -191,9 +192,16 @@ function isCheckpointResult(value: unknown): value is KBrainCheckpointResult {
 async function readError(response: Response) {
   const body = await response.text();
   let message = body.trim();
+  // A failed model discovery also says why (errorCode, upstreamStatus,
+  // upstreamMessage); keep those for the provider editor to explain.
+  let reason: Record<string, string | number> = {};
   try {
-    const parsed = JSON.parse(body) as { error?: string; message?: string };
-    message = parsed.error || parsed.message || message;
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    message = stringField(parsed.error) || stringField(parsed.message) || message;
+    reason = discoveryFailureReason(parsed);
+    // Coded errors may say why in a short machine-readable reason (history import conflicts).
+    const why = stringField(parsed.reason).trim();
+    if (reason.errorCode && why) reason.reason = why;
   } catch {
     // Keep the original response body for non-JSON server errors.
   }
@@ -206,8 +214,27 @@ async function readError(response: Response) {
   Object.assign(error, {
     status: response.status,
     ...(Number.isFinite(retryAfterMs) ? { retryAfterMs } : {}),
+    ...reason,
   });
   return error;
+}
+
+function stringField(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function discoveryFailureReason(body: Record<string, unknown>): Record<string, string | number> {
+  const errorCode = stringField(body.errorCode).trim();
+  if (!errorCode) return {};
+  const status = body.upstreamStatus;
+  const upstreamMessage = stringField(body.upstreamMessage).trim();
+  return {
+    errorCode,
+    ...(typeof status === "number" && Number.isInteger(status) && status > 0
+      ? { upstreamStatus: status }
+      : {}),
+    ...(upstreamMessage ? { upstreamMessage } : {}),
+  };
 }
 
 export function createKBrainClient(inputOptions: KBrainClientOptions = {}) {
@@ -236,6 +263,11 @@ export function createKBrainClient(inputOptions: KBrainClientOptions = {}) {
     });
   }
 
+  /** Generic workspace filesystem resource (`/v1/fs`, e.g. action "list"). */
+  async function filesystem<T>(input: Record<string, unknown>): Promise<T> {
+    return request<T>("/v1/fs", { method: "POST", body: JSON.stringify(input) });
+  }
+
   async function searchHistory<T>(args: Record<string, unknown> = {}): Promise<T> {
     return request<T>("/v1/history/search", {
       method: "POST",
@@ -258,6 +290,8 @@ export function createKBrainClient(inputOptions: KBrainClientOptions = {}) {
       checkpoint: "available" | "partial" | "not_found" | "unresolved";
       checkpoint_reason?: string;
       fingerprint: string;
+      /** A backend with history_import_prefix_update extended an earlier import in place. */
+      updated?: boolean;
     }>("/v1/migrations/liveagent-history", {
       method: "POST",
       body: JSON.stringify(input),
@@ -272,6 +306,7 @@ export function createKBrainClient(inputOptions: KBrainClientOptions = {}) {
       (result.status !== "imported" && result.status !== "already_imported") ||
       !["available", "partial", "not_found", "unresolved"].includes(result.checkpoint) ||
       (result.checkpoint_reason !== undefined && typeof result.checkpoint_reason !== "string") ||
+      (result.updated !== undefined && typeof result.updated !== "boolean") ||
       typeof result.fingerprint !== "string" ||
       !result.fingerprint.trim()
     ) {
@@ -701,8 +736,9 @@ export function createKBrainClient(inputOptions: KBrainClientOptions = {}) {
 
   /**
    * Run options with review_scope "per_run" when the backend reviews per permission mode, and
-   * without mcp_elicitation when the backend cannot relay form elicitations, and without
-   * html_previews when it cannot save previews.
+   * without mcp_elicitation when the backend cannot relay form elicitations, without
+   * html_previews when it cannot save previews, and without referenced_conversations when it
+   * cannot read referenced conversations.
    */
   async function scopedRunOptions<T extends KBrainRunOptions | undefined>(
     options: T,
@@ -726,6 +762,13 @@ export function createKBrainClient(inputOptions: KBrainClientOptions = {}) {
       !(health && hasFrozenCapability(health, KBRAIN_HTML_PREVIEWS_CAPABILITY))
     ) {
       const { html_previews: _unsupported, ...rest } = scoped;
+      scoped = rest;
+    }
+    if (
+      scoped.referenced_conversations &&
+      !(health && hasFrozenCapability(health, KBRAIN_CONVERSATION_REFERENCES_CAPABILITY))
+    ) {
+      const { referenced_conversations: _unsupported, ...rest } = scoped;
       scoped = rest;
     }
     return scoped as T;
@@ -1201,6 +1244,7 @@ export function createKBrainClient(inputOptions: KBrainClientOptions = {}) {
     ...createKBrainQueueClient(inputOptions),
     createSession,
     requestMemory,
+    filesystem,
     searchHistory,
     importLegacyHistory,
     listSessions,
