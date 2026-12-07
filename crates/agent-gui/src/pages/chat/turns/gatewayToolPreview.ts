@@ -18,12 +18,14 @@ import {
   TOOL_APPROVAL_ALLOW_SESSION_ARG,
   TOOL_APPROVAL_DEADLINE_ARG,
   TOOL_APPROVAL_DEFAULT_SCOPE_ARG,
+  TOOL_APPROVAL_ID_ARG,
   TOOL_APPROVAL_NOTICE_ARG,
   TOOL_APPROVAL_PENDING_ARG,
   TOOL_APPROVAL_PREVIEW_ARG,
   TOOL_APPROVAL_REMEMBER_RULES_ARG,
   TOOL_APPROVAL_SESSION_SCOPE_ARG,
   TOOL_APPROVAL_SESSION_WIDE_ARG,
+  TOOL_APPROVAL_START_SESSION_ARG,
   TOOL_APPROVAL_SUMMARY_ARG,
   TOOL_APPROVAL_SYNTHETIC_ARG_KEYS,
   TOOL_PERMISSION_AUTO_RESOLVED_ARG,
@@ -166,6 +168,7 @@ export function withoutApprovalSyntheticArgs(
 // args carries the same truncated text + true metrics + monotonic progress.
 export function buildGatewayToolCallPreviewArguments(
   toolCall: Pick<ToolCall, "id" | "name" | "arguments">,
+  conversationId?: string,
 ) {
   // MCP elicitation forms of the call, from the desktop's pending store only (the same
   // keys in the model's arguments were just dropped).
@@ -181,11 +184,12 @@ export function buildGatewayToolCallPreviewArguments(
   // K-brain 审批不设截止时间(deadlineAt 为 null),不发截止标记,远端也不显示倒计时;
   // 有可记住的规则时带上规则与默认作用域,远端审批栏据此提供"允许并记住"。
   // 后端没有询问就放行的调用(permission.auto_resolved)带上来源标记。
-  const pending = toolCall.id ? getPendingToolApproval(toolCall.id) : null;
+  const pending = toolCall.id ? getPendingToolApproval(toolCall.id, conversationId) : null;
   const autoResolved = toolCall.id ? getPermissionAutoResolved(toolCall.id) : null;
   const approvalOverlay: Record<string, unknown> | null = pending
     ? {
         [TOOL_APPROVAL_PENDING_ARG]: true,
+        ...(pending.approvalId ? { [TOOL_APPROVAL_ID_ARG]: pending.approvalId } : {}),
         ...(pending.deadlineAt === null
           ? {}
           : { [TOOL_APPROVAL_DEADLINE_ARG]: pending.deadlineAt }),
@@ -212,6 +216,8 @@ export function buildGatewayToolCallPreviewArguments(
             }
           : {}),
         ...(pending.preview ? { [TOOL_APPROVAL_PREVIEW_ARG]: pending.preview } : {}),
+        // Only K-brain's detail makes the WebUI show the StartSession suggestion card.
+        ...(pending.detail ? { [TOOL_APPROVAL_START_SESSION_ARG]: pending.detail } : {}),
         ...(pending.notice
           ? {
               [TOOL_APPROVAL_NOTICE_ARG]: clampApprovalText(
@@ -246,6 +252,7 @@ export function buildGatewayToolCallPreviewArguments(
   if (toolCall.name === EXIT_PLAN_MODE_TOOL_NAME) {
     return {
       ...sourceArgs,
+      ...(approvalOverlay ?? {}),
       [EXIT_PLAN_MODE_PENDING_ARG]: isPlanDecisionPending(toolCall.id),
       [EXIT_PLAN_MODE_APPROVED_ARG]: isPlanApprovalToolCall(toolCall.id),
     };

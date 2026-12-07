@@ -1,4 +1,6 @@
 import { invoke } from "@liveagent/app/shims/tauriCore";
+import { sameChildReportRefs } from "@liveagent/ui/lib/chat/childReports";
+import { sameSessionRole } from "@liveagent/ui/lib/settings/roles";
 import { createUuid } from "@liveagent/ui/lib/shared/id";
 import { sortSidebarConversations } from "@liveagent/ui/lib/sidebar/reconcile";
 import { conversationMatchesScope } from "@liveagent/ui/lib/sidebar/scope";
@@ -9,6 +11,7 @@ import type {
   SidebarWorkdirSummary,
 } from "@liveagent/ui/lib/sidebar/types";
 import { sameExternalRun } from "@liveagent/ui/lib/sidebar/types";
+import { setApprovalConversations } from "../tools/toolApproval";
 import { createKBrainClient } from "./client";
 import { summaryForSession } from "./history";
 import {
@@ -64,6 +67,10 @@ function dropRunning(id: string) {
   const timer = finishing.get(id);
   if (timer !== undefined) clearTimeout(timer);
   finishing.delete(id);
+}
+
+function refreshApprovalConversations() {
+  setApprovalConversations([...withRunning(desired, running).values()]);
 }
 
 function clearAllRunning() {
@@ -134,17 +141,45 @@ function sameConversation(a: SidebarConversation | undefined, b: SidebarConversa
     a.selectedModelJson === b.selectedModelJson &&
     a.createdAt === b.createdAt &&
     a.forkedFromSessionId === b.forkedFromSessionId &&
-    sameExternalRun(a.externalRun, b.externalRun)
+    a.parentId === b.parentId &&
+    a.origin === b.origin &&
+    a.depth === b.depth &&
+    sameExternalRun(a.externalRun, b.externalRun) &&
+    a.activeRun?.clientRequestId === b.activeRun?.clientRequestId &&
+    a.activeRun?.awaitingUser === b.activeRun?.awaitingUser &&
+    a.delegationState === b.delegationState &&
+    sameChildReportRefs(a.pendingChildReports, b.pendingChildReports) &&
+    a.childReportsHeld === b.childReportsHeld &&
+    sameSessionRole(a.role, b.role)
   );
 }
 
 async function publish(input: Record<string, unknown>): Promise<boolean> {
-  const nativeSummary = (value: SidebarConversation) => ({
-    ...value,
-    messageCount: value.messageCount ?? 0,
-    isPinned: value.isPinned === true,
-    isShared: value.isShared === true,
-  });
+  const nativeSummary = (value: SidebarConversation) => {
+    // Rust reads the child relation as Option<String>/Option<i32>: leave the keys out
+    // instead of sending blanks or a non-integer depth that would fail the publication.
+    // activeRun and delegationState are for this desktop only; the Gateway has no field for them.
+    // pendingChildReports and childReportsHeld go along (ConversationSummary fields 17 and 18),
+    // and so does role (field 19, sent as JSON).
+    const {
+      parentId,
+      origin,
+      depth,
+      activeRun: _activeRun,
+      delegationState: _delegationState,
+      ...rest
+    } = value;
+    const parent = parentId?.trim();
+    return {
+      ...rest,
+      messageCount: value.messageCount ?? 0,
+      isPinned: value.isPinned === true,
+      isShared: value.isShared === true,
+      ...(parent ? { parentId: parent } : {}),
+      ...(origin ? { origin } : {}),
+      ...(typeof depth === "number" && Number.isInteger(depth) && depth > 0 ? { depth } : {}),
+    };
+  };
   if (Array.isArray(input.conversations)) {
     input = { ...input, conversations: input.conversations.map(nativeSummary) };
   }
@@ -273,14 +308,20 @@ function onSnapshot(snapshot: KBrainSessionSyncSnapshot) {
     delivered = new Map();
   }
   backendEpoch = snapshot.epoch;
-  items = withKBrainMappingBatch(() =>
-    [...snapshot.sessions.values()].map((session) => {
-      const id = ensureKBrainConversationId(session.id);
+  items = withKBrainMappingBatch(() => {
+    const sessions = [...snapshot.sessions.values()];
+    // Map every session first: a child listed before its parent still resolves parentId.
+    const ids = sessions.map((session) => {
+      if (session.parent_session_id) ensureKBrainConversationId(session.parent_session_id);
+      return ensureKBrainConversationId(session.id);
+    });
+    return sessions.map((session, index) => {
+      const id = ids[index];
       const next = summaryForSession(session, id);
       const previous = desired.get(id);
       return previous && sameConversation(previous, next) ? previous : next;
-    }),
-  );
+    });
+  });
   workdirs = snapshot.workdirs.map((item) => ({
     path: item.cwd,
     conversationCount: item.count,
@@ -288,6 +329,7 @@ function onSnapshot(snapshot: KBrainSessionSyncSnapshot) {
   }));
   desired = new Map(items.map((item) => [item.id, item]));
   releaseListedRunning();
+  refreshApprovalConversations();
   const event: SidebarBackendEvent = {
     kind: "reset",
     conversations: items,
@@ -328,6 +370,15 @@ function onChanges(input: {
   const nextItems = new Map(items.map((item) => [item.id, item]));
   const pendingEvents: SidebarBackendEvent[] = [];
   withKBrainMappingBatch(() => {
+    // Map listed upserts first: a child delivered before its parent still resolves parentId.
+    for (const change of input.changes) {
+      const backendId = change.id.trim();
+      if (backendId && change.kind !== "delete" && change.listed) {
+        ensureKBrainConversationId(backendId);
+        const parentSessionId = change.session.parent_session_id;
+        if (parentSessionId) ensureKBrainConversationId(parentSessionId);
+      }
+    }
     for (const change of input.changes) {
       const backendId = change.id.trim();
       if (!backendId) continue;
@@ -366,6 +417,7 @@ function onChanges(input: {
   desired = nextDesired;
   releaseListedRunning();
   items = [...nextItems.values()];
+  refreshApprovalConversations();
   workdirs = input.workdirs.map((item) => ({
     path: item.cwd,
     conversationCount: item.count,
@@ -401,6 +453,7 @@ function changedConnection() {
   desired = new Map();
   // Another backend: rows of runs against the previous one do not belong to it.
   clearAllRunning();
+  refreshApprovalConversations();
   items = [];
   workdirs = [];
   sync.restart();
@@ -461,6 +514,7 @@ export const kBrainSidebarSync = {
         items = [];
         workdirs = [];
         desired.clear();
+        setApprovalConversations([]);
         delivered.clear();
         generation = createUuid();
       }
@@ -498,6 +552,7 @@ export const kBrainSidebarSync = {
     if (timer !== undefined) clearTimeout(timer);
     finishing.delete(conversation.id);
     running.set(conversation.id, conversation);
+    refreshApprovalConversations();
     queuePublication();
   },
   /** The turn ended. A conversation K-brain lists keeps K-brain's row. */
@@ -511,7 +566,10 @@ export const kBrainSidebarSync = {
       conversationId,
       setTimeout(() => {
         finishing.delete(conversationId);
-        if (running.delete(conversationId)) queuePublication();
+        if (running.delete(conversationId)) {
+          refreshApprovalConversations();
+          queuePublication();
+        }
       }, FINISHED_RUN_GRACE_MS),
     );
   },

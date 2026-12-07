@@ -19,10 +19,16 @@ import {
   resolveKBrainRunSandbox,
 } from "@liveagent/ui/lib/chat/permissionModes";
 import {
+  readStartSessionApprovalDetail,
+  START_SESSION_TOOL_NAME,
+} from "@liveagent/ui/lib/chat/startSession";
+import {
   approvalPreviewFromKBrain,
   approvalPreviewFromToolCall,
   clampApprovalText,
+  TOOL_APPROVAL_PENDING_ARG,
 } from "@liveagent/ui/lib/chat/toolApprovalArgs";
+import { normalizeChildSessionLimit } from "@liveagent/ui/lib/settings/normalizers";
 import { appendMessagesToConversation } from "../../../lib/chat/conversation/conversationState";
 import { buildConversationStateFromWindow } from "../../../lib/chat/history/chatHistory";
 import {
@@ -47,6 +53,7 @@ import { getKBrainHistoryWindow } from "../../../lib/kbrain/history";
 import { mergeUnacceptedKBrainInputs, protectKBrainInput } from "../../../lib/kbrain/historySync";
 import { getKBrainSessionId } from "../../../lib/kbrain/mapping";
 import { kbrainRunMcpServerIds } from "../../../lib/kbrain/mcp";
+import { kbrainReferencedRoles } from "../../../lib/kbrain/roleReferences";
 import { isKBrainHtmlPreviewsPreferred } from "../../../lib/kbrain/sandboxedUiPreferences";
 import { kbrainPromptText } from "../../../lib/kbrain/sessionTitle";
 import { canonicalKBrainToolPolicies } from "../../../lib/kbrain/toolPolicies";
@@ -78,6 +85,7 @@ import {
 import { recordPermissionAutoResolved } from "../../../lib/tools/permissionAutoResolved";
 import { projectBackendPlan } from "../../../lib/tools/planModeTools";
 import { hasPendingToolApproval, requestToolApproval } from "../../../lib/tools/toolApproval";
+import { followParentRun, followStartedChildSession } from "../childSessions/followRun";
 import {
   buildGatewayToolCallPreviewArguments,
   withoutApprovalSyntheticArgs,
@@ -88,6 +96,8 @@ import type { RunTextConversationTurnParams } from "./runTextConversationTurn";
 // The bar menu names the rules "allow for this session" stores; an interpreter rule can be
 // as long as the command, so the label is cut.
 const SESSION_SCOPE_LABEL_MAX_CHARS = 300;
+/** How long a follow waits for K-brain to report the run it should attach to. */
+const FOLLOW_ATTACH_TIMEOUT_MS = 10_000;
 
 type Params = RunAgentConversationTurnParams | RunTextConversationTurnParams;
 
@@ -115,6 +125,11 @@ export function canonicalRunOptions(params: Params, uploadsRoot?: string): KBrai
   const referencedConversations = agentMode
     ? kbrainReferencedConversations(params.referencedConversations, params.conversationId)
     : [];
+  // Plan mode opens no child sessions, so it names no roles; the tokens stay in the text.
+  const referencedRoles =
+    agentMode && params.planModeEnabled !== true
+      ? kbrainReferencedRoles(params.referencedRoles)
+      : [];
   return {
     mode: agentMode ? "agent" : "chat",
     ...(reasoning ? { reasoning } : {}),
@@ -134,7 +149,26 @@ export function canonicalRunOptions(params: Params, uploadsRoot?: string): KBrai
     ...(agentMode && params.planModeEnabled !== undefined
       ? { plan_mode_enabled: params.planModeEnabled }
       : {}),
+    // The client drops both unless the backend advertises model_child_sessions. agent_roles
+    // says the cards show roles; it and referenced_roles go only with capability agent_roles.
+    ...(agentMode
+      ? {
+          child_sessions: true,
+          child_session_limit: normalizeChildSessionLimit(params.childSessionLimit),
+          agent_roles: true,
+        }
+      : {}),
+    ...(referencedRoles.length ? { referenced_roles: referencedRoles } : {}),
   };
+}
+
+/**
+ * The StartSession suggestion card: only K-brain's detail.kind "start_session". Its generic
+ * StartSession gate has no detail and keeps the plain bar (it does not know reason do_here).
+ */
+function startSessionApprovalDetail(detail: unknown) {
+  const card = readStartSessionApprovalDetail(detail);
+  return card ? { detail: card } : {};
 }
 
 function turnCommandParams(
@@ -157,10 +191,15 @@ function turnCommandParams(
 export async function runKBrainConversationTurn(params: Params): Promise<void> {
   let round = 1;
   const { transcriptStore, gatewayBridgeEvents, hookLifecycle, cancellation } = params;
+  // Following a run K-brain started: there is no local prompt; the run's own history carries
+  // its user message, and the turn only attaches to the run.
+  const follow = ("followClientRequestId" in params && params.followClientRequestId?.trim()) || "";
   const context = params.buildPreparedContext(params.getNextConversationState(), undefined, {
     includeUploadedFilesMetadata: true,
   });
-  const user = context.messages.filter((message) => message.role === "user").at(-1);
+  const user = follow
+    ? undefined
+    : context.messages.filter((message) => message.role === "user").at(-1);
   const prompt = kbrainPromptText(user);
   const results = new Map<string, ToolResultMessage>();
   const calls = new Map<string, ToolCall>();
@@ -202,7 +241,7 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
       type: "tool_call",
       id: call.id,
       name: call.name,
-      arguments: buildGatewayToolCallPreviewArguments(call),
+      arguments: buildGatewayToolCallPreviewArguments(call, params.conversationId),
       conversation_id: params.conversationId,
       round: callRounds.get(call.id) ?? round,
     });
@@ -253,7 +292,7 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
       // card closed until K-brain registers the question.
       arguments:
         autoResolvedCallIds.has(call.id) || call.name === ASK_USER_QUESTION_TOOL_NAME
-          ? buildGatewayToolCallPreviewArguments(call)
+          ? buildGatewayToolCallPreviewArguments(call, params.conversationId)
           : withoutApprovalSyntheticArgs(call.arguments),
       conversation_id: params.conversationId,
       round,
@@ -300,6 +339,8 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
     });
   };
   const onToolResult = (call: ToolCall, result: ToolResultMessage) => {
+    // A started child session's first turn runs in K-brain; show it like a local one.
+    if (call.name === START_SESSION_TOOL_NAME && !result.isError) followStartedChildSession(result);
     if (call.name === "ExitPlanMode" && !result.isError) {
       projectToolResult(call, {
         ...result,
@@ -341,7 +382,10 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
   // 结束时再读一次目标对齐。
   const storedGoal = readStoredGoalState(params.conversationId);
   const answersGoal =
-    !command && storedGoal?.status === "paused" && storedGoal.reason === "awaiting_input";
+    !follow &&
+    !command &&
+    storedGoal?.status === "paused" &&
+    storedGoal.reason === "awaiting_input";
   if (answersGoal && storedGoal) {
     publishGoalState(params.conversationId, { ...storedGoal, status: "active", reason: undefined });
   }
@@ -349,15 +393,17 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
   let goalInvolved = command?.kind === "goal" || answersGoal;
   const readGoalState = () => latestGoalState;
   const readLiveUsage = () => liveUsage;
-  let attachClientRequestId: string | undefined;
+  let attachClientRequestId: string | undefined = follow || undefined;
   noteKBrainSubagentTurnStarted(params.conversationId);
   // Keep the original message (including attachments and retry identity), rather
   // than the prepared model-context copy which can strip local metadata.
-  const localInput = params
-    .getNextConversationState()
-    .segments.flatMap((segment) => segment.messages)
-    .filter((message) => message.role === "user")
-    .at(-1);
+  const localInput = follow
+    ? undefined
+    : params
+        .getNextConversationState()
+        .segments.flatMap((segment) => segment.messages)
+        .filter((message) => message.role === "user")
+        .at(-1);
   const acceptInput = localInput ? protectKBrainInput(params.conversationId, localInput) : () => {};
   try {
     const uploadsRoot = await resolveUploadStagingRoot();
@@ -367,9 +413,12 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
       liveUsage = undefined;
       let accepted = false;
       const assistant = await runKBrainTurn({
+        verifyRunLease: gatewayBridgeEvents.verifyRunLease,
+        persistRoleDraftPost: round === 1 ? gatewayBridgeEvents.persistRoleDraftPost : undefined,
         onAccepted: () => {
           accepted = true;
           acceptInput();
+          gatewayBridgeEvents.onRunAccepted?.();
         },
         locale: params.locale,
         conversationId: params.conversationId,
@@ -384,6 +433,10 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
             (user && "id" in user && typeof user.id === "string" ? user.id : undefined))
           : undefined,
         ...turnCommandParams(command, attachClientRequestId),
+        // A child's task is accepted before the parent's tool result arrives; 10 s is ample.
+        ...(follow ? { attachTimeoutMs: FOLLOW_ATTACH_TIMEOUT_MS } : {}),
+        // A child's run end may start its parent's run to take the report; show that one too.
+        onParentRun: followParentRun,
         onGoalUpdate: (state) => {
           latestGoalState = state;
           if (state.status === "active" || state.status === "continuing") goalInvolved = true;
@@ -472,21 +525,28 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
           return answers.map(kbrainQuestionAnswerPayload);
         },
         onPermissionRequest: async (request, signal, refusal) => {
-          // Key the approval by its tool call so the Gateway preview overlays the
-          // pending marker and scope on that call for WebUI; re-push the call when
-          // the approval starts and settles. Without a known, free call id the
-          // permission id still works for the desktop bar.
+          // Link the prompt to its tool row when available. A second waiter on that
+          // row, or a permission with no tool call, needs its own Gateway row.
           const call = request.tool_call_id ? calls.get(request.tool_call_id) : undefined;
-          const tiedCall = call && !hasPendingToolApproval(call.id) ? call : undefined;
+          const tiedCall =
+            call && !hasPendingToolApproval(call.id, params.conversationId) ? call : undefined;
+          const approvalCall = tiedCall ?? {
+            id: request.permission_id,
+            name: request.tool,
+            arguments: {},
+          };
           const syncGatewayCall = () => {
-            if (!tiedCall) return;
             gatewayBridgeEvents.queueEvent({
               type: "tool_call",
-              id: tiedCall.id,
-              name: tiedCall.name,
-              arguments: buildGatewayToolCallPreviewArguments(tiedCall),
+              id: approvalCall.id,
+              name: approvalCall.name,
+              arguments: {
+                // An empty argument update preserves the previous WebUI preview.
+                [TOOL_APPROVAL_PENDING_ARG]: false,
+                ...buildGatewayToolCallPreviewArguments(approvalCall, params.conversationId),
+              },
               conversation_id: params.conversationId,
-              round: callRounds.get(tiedCall.id) ?? round,
+              round: callRounds.get(approvalCall.id) ?? round,
             });
           };
           // Backends with permission_rules say which rules "allow and remember" stores;
@@ -494,7 +554,8 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
           // segment. K-brain waits for the answer, so the approval has no deadline.
           const rememberRules = request.suggestion?.rules ?? [];
           const approval = requestToolApproval({
-            toolCallId: tiedCall?.id ?? request.permission_id,
+            toolCallId: approvalCall.id,
+            approvalId: request.permission_id,
             toolName: request.tool,
             summary: [request.command, request.description].filter(Boolean).join("\n\n"),
             conversationId: params.conversationId,
@@ -512,6 +573,7 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
               approvalPreviewFromKBrain(request.tool, request.preview) ??
               (call ? approvalPreviewFromToolCall(request.tool, call.arguments) : undefined),
             notice: refusal,
+            ...startSessionApprovalDetail(request.detail),
             signal: signal
               ? AbortSignal.any([approvalController.signal, signal])
               : approvalController.signal,
@@ -588,8 +650,7 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
           }
         },
       }).catch(async (error: unknown) => {
-        // Stop can arrive before the acceptance response. The transport recovers
-        // and cancels that run, then throws; it still committed authoritative input.
+        // A stop can recover and cancel an accepted run before the transport throws.
         if (accepted) {
           try {
             const history = await getKBrainHistoryWindow(params.conversationId);
@@ -669,6 +730,7 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
       params.applyConversationState(state);
       const goalState = readGoalState();
       const nextRound =
+        !follow &&
         goalState?.status === "continuing" &&
         projected.stopReason === "stop" &&
         !cancellation.userStop.signal.aborted
@@ -712,6 +774,8 @@ export async function runKBrainConversationTurn(params: Params): Promise<void> {
       break;
     }
   } finally {
+    // Rejected remote drafts remain in the browser, including failures during staging.
+    if (gatewayBridgeEvents.onRunAccepted) acceptInput();
     if (goalInvolved) {
       void settleGoalAfterTurn({
         client: createKBrainClient(),
