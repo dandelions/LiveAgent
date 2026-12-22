@@ -1536,6 +1536,29 @@ test("GatewayWebSocketClient reconnects once and retries chatCommand with the sa
   resetGatewayWebSocketClient();
 });
 
+test("GatewayWebSocketClient only looks up the original fresh role draft after a lost receipt", async () => {
+  installBrowser();
+  const { codec, getGatewayWebSocketClient, resetGatewayWebSocketClient } = loadGatewaySocket();
+  resetGatewayWebSocketClient();
+  const command = getGatewayWebSocketClient("token").chatCommand({
+    type: "chat.submit", message: "role draft", roleId: "writer", clientRequestId: "client-role",
+  });
+  const first = await connectAndAuth(codec, 0);
+  await waitFor(() => findFrame(codec, first, "chatCommand"), "original role request");
+  assert.equal(findFrame(codec, first, "chatCommand").json.chat_command.type, "chat.submit");
+  first.close({ code: 1006, wasClean: false });
+  const second = await connectAndAuth(codec, 1);
+  await waitFor(() => findFrame(codec, second, "chatCommand"), "role lookup");
+  const lookup = findFrame(codec, second, "chatCommand");
+  assert.equal(lookup.json.chat_command.type, "chat.resume");
+  assert.equal(lookup.json.chat_command.request.client_request_id, "client-role");
+  second.receiveBinary(codec.encodeServerFrame({
+    request_id: lookup.requestId, chat_accepted: { run_id: "role-original" },
+  }));
+  assert.deepEqual(await command, { runId: "role-original", conversationId: "", acceptedSeq: 0 });
+  resetGatewayWebSocketClient();
+});
+
 test("GatewayWebSocketClient uses a short ACK timeout and preserves a generated client id", async () => {
   const timers = createManualTimers();
   installBrowser({ ...timers });
@@ -2062,4 +2085,66 @@ test("GatewayWebSocketClient refreshes status immediately on wake with a healthy
     "wake-triggered status_get",
   );
   resetGatewayWebSocketClient();
+});
+
+test("provider probe, its availability check and diagnostics logs round-trip as agent requests", async () => {
+  installBrowser();
+  const { codec, getGatewayWebSocketClient, resetGatewayWebSocketClient } = loadGatewaySocket();
+  resetGatewayWebSocketClient();
+  try {
+    const client = getGatewayWebSocketClient("token");
+    const probes = () =>
+      frames(codec, socket).filter((frame) => frame.json.agent_request?.provider_probe !== undefined);
+
+    const available = client.providerProbeAvailable();
+    const socket = await connectAndAuth(codec);
+    await waitFor(() => probes().length === 1, "probe availability request");
+    const check = probes()[0];
+    assert.equal(check.json.agent_request.provider_probe.check_only, true);
+    socket.receiveBinary(
+      codec.encodeServerFrame({
+        request_id: check.requestId,
+        agent_response: { provider_probe_resp: {} },
+      }),
+    );
+    assert.equal(await available, true);
+
+    const probing = client.providerProbe({
+      type: "codex",
+      baseUrl: "https://host:8443/v1",
+      providerId: "provider-a",
+      useSystemProxy: true,
+      model: "gpt-test",
+    });
+    await waitFor(() => probes().length === 2, "probe request");
+    const request = probes()[1];
+    const sent = request.json.agent_request.provider_probe;
+    assert.equal(sent.provider_type, "codex");
+    assert.equal(sent.base_url, "https://host:8443/v1");
+    assert.equal(sent.provider_id, "provider-a");
+    assert.equal(sent.use_system_proxy, true);
+    assert.equal(sent.model, "gpt-test");
+    assert.equal(sent.check_only ?? false, false);
+    const answer = { providerId: "provider-a", steps: [{ name: "dns", ok: true, skipped: false }], ok: true };
+    socket.receiveBinary(
+      codec.encodeServerFrame({
+        request_id: request.requestId,
+        agent_response: { provider_probe_resp: { probe_json: JSON.stringify(answer) } },
+      }),
+    );
+    assert.deepEqual(await probing, { available: true, probe: answer });
+
+    const logsPromise = client.diagnosticsLogs();
+    await waitFor(() => findAgentRequest(codec, socket, "diagnostics_logs"), "logs request");
+    const logsRequest = findAgentRequest(codec, socket, "diagnostics_logs");
+    socket.receiveBinary(
+      codec.encodeServerFrame({
+        request_id: logsRequest.requestId,
+        agent_response: { diagnostics_logs_resp: { unsupported: true } },
+      }),
+    );
+    assert.deepEqual(await logsPromise, { available: false });
+  } finally {
+    resetGatewayWebSocketClient();
+  }
 });

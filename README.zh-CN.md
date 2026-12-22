@@ -118,6 +118,7 @@ LiveAgent 是一个 **本地优先** 的 AI Agent 桌面客户端。它将大语
 ### 🌐 远程 Gateway
 
 - **浏览器随处访问** — Go 网关(WebSocket + Protobuf),WebUI 远程操控本地 Agent
+- **手机客户端** — Android 应用内置 K-brain,装上即可单独使用;iOS 应用连接你自己的 Gateway(iOS 目前需[从源码构建](docs/architecture/mobile.md))
 - **断线可恢复** — 有界 seq window 补齐短时断线,桌面端持久化兜底
 
 ---
@@ -133,6 +134,7 @@ LiveAgent 是一个 **本地优先** 的 AI Agent 桌面客户端。它将大语
 | macOS | Intel(x64)与 Apple Silicon(aarch64)双架构 |
 | Windows | x64,需 WebView2 运行时(Windows 11 已内置) |
 | Linux | x86_64,需 WebKitGTK 4.1(Ubuntu 22.04+ / Debian 12+ 等) |
+| Android | 64 位 ARM(arm64),Android 8 或更高 |
 
 ### macOS 用户
 
@@ -162,6 +164,12 @@ LiveAgent 是一个 **本地优先** 的 AI Agent 桌面客户端。它将大语
 | AppImage | 任意发行版 | `chmod +x` 后直接运行 |
 | DEB | Debian / Ubuntu 系 | `sudo dpkg -i LiveAgent-<版本>-Linux-x86_64.deb` |
 | RPM | Fedora / openSUSE 系 | `sudo rpm -i LiveAgent-<版本>-Linux-x86_64.rpm` |
+
+### Android 用户
+
+从 [Releases](https://github.com/Stack-Cairn/LiveAgent/releases/latest) 下载 `LiveAgent-<版本>-Android-arm64.apk`,在手机上打开并允许安装此来源的应用。新版本可直接覆盖安装,数据会保留。
+
+> 已内置 K-brain,无需部署 Gateway。手机上没有 Git、Node 和 Python。
 
 ### 需要远程访问? 部署 Gateway
 
@@ -302,6 +310,8 @@ location / {
 | `make desktop-build-macos-release` | macOS 签名发布构建 |
 | `make build-linux` | Linux amd64 网关 |
 | `make build-linux-arm` | Linux arm64 网关 |
+| `make mobile-android-debug` | 构建 Android 调试 APK |
+| `make mobile-ios-simulator` | 构建 iOS 模拟器版本(macOS) |
 | `make proto` | 重新生成 Protobuf 代码 |
 | `make clean` | 清理构建产物 |
 
@@ -327,11 +337,13 @@ LiveAgent/
 │   │   │   └── prompt/           #   System Prompt 模板
 │   │   └── src-tauri/            # Rust 后端 (Tauri)
 │   │
-│   └── agent-gateway/            # Go 网关服务
-│       ├── cmd/gateway/          #   入口
-│       ├── internal/             #   核心实现
-│       ├── proto/v2/             #   Protobuf 定义
-│       └── web/                  #   嵌入式 WebUI
+│   ├── agent-gateway/            # Go 网关服务
+│   │   ├── cmd/gateway/          #   入口
+│   │   ├── internal/             #   核心实现
+│   │   ├── proto/v2/             #   Protobuf 定义
+│   │   └── web/                  #   嵌入式 WebUI
+│   │
+│   └── agent-mobile/             # Android (Kotlin) 与 iOS (Swift) 客户端
 │
 ├── docs/                         # 项目文档
 │   ├── architecture/             #   架构设计

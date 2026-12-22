@@ -61,6 +61,7 @@ struct OutboundLaneSender {
 
 #[derive(Clone)]
 pub(crate) struct GatewayOutboundSender {
+    pub(super) chat_identity: Option<String>,
     lane: Arc<OutboundLaneSender>,
     ingress_lane: Option<Arc<OutboundLaneSender>>,
 }
@@ -82,6 +83,7 @@ impl GatewayOutboundSender {
             Self {
                 lane,
                 ingress_lane: None,
+                chat_identity: None,
             },
             rx,
         )
@@ -450,11 +452,12 @@ impl GatewayController {
 
         let (
             outbound_control_tx,
-            outbound_tx,
+            mut outbound_tx,
             outbound_control_rx,
             outbound_interactive_rx,
             outbound_ingress_rx,
         ) = GatewayOutboundSender::agent_lanes();
+        outbound_tx.chat_identity = Some(Self::chat_identity_for_config(&effective)?);
         self.set_outbound_sender(Some(outbound_tx));
         self.set_outbound_control_sender(Some(outbound_control_tx));
         let (terminal_stop_tx, terminal_stop_rx) = watch::channel(false);
@@ -667,13 +670,6 @@ impl GatewayController {
         send_agent_envelope_to(sender, envelope).await
     }
 
-    pub(crate) async fn send_agent_ingress_envelope(
-        &self,
-        envelope: proto::AgentEnvelope,
-    ) -> Result<(), String> {
-        self.current_outbound_sender()?.send_ingress(envelope).await
-    }
-
     pub(crate) fn current_outbound_sender(&self) -> Result<GatewayOutboundSender, String> {
         self.outbound_tx
             .lock()
@@ -719,6 +715,33 @@ impl GatewayController {
             };
             if let Err(error) = send_agent_envelope_to(sender, envelope).await {
                 eprintln!("send gateway uploaded image preview response failed: {error}");
+            }
+        });
+        Ok(())
+    }
+
+    /// 检测要等握手超时（约 1.5s），测速最长 10s；spawn 出去，别让 Ping、
+    /// 聊天探活（ChatPrepareTimeout 2s）在单线程调度循环里排队。
+    pub(crate) fn spawn_proxy_detect_response(
+        self: &std::sync::Arc<Self>,
+        request_id: String,
+        request: proto::ProxyDetectRequest,
+    ) -> Result<(), String> {
+        let this = std::sync::Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let result = match gateway_bridge::handle_proxy_detect(request).await {
+                Ok(response) => {
+                    this.send_agent_envelope(proto::AgentEnvelope {
+                        request_id: request_id.clone(),
+                        timestamp: now_unix_seconds(),
+                        payload: Some(proto::agent_envelope::Payload::ProxyDetectResp(response)),
+                    })
+                    .await
+                }
+                Err(error) => this.send_error_response(request_id, 400, error).await,
+            };
+            if let Err(error) = result {
+                eprintln!("handle proxy detect failed: {error}");
             }
         });
         Ok(())

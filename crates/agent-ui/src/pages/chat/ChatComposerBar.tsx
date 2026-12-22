@@ -1,3 +1,4 @@
+import { isPhoneApp } from "@liveagent/adapters/appShell";
 import {
   type ChatRuntimeControls,
   type CommandSafetyMode,
@@ -10,8 +11,18 @@ import {
   type SttProviderId,
 } from "@liveagent/app/lib/settings";
 import { CommandSafetyModeSelector } from "@liveagent/ui/components/chat/CommandSafetyModeSelector";
-import { ComposerAttachmentCard } from "@liveagent/ui/components/chat/ComposerAttachmentCard";
+import {
+  COMPOSER_PANEL_CLASS,
+  type ComposerAddActions,
+  ComposerAddMenu,
+  ComposerPanelActions,
+  ComposerPanelToggle,
+} from "@liveagent/ui/components/chat/ComposerAddMenu";
 import { ComposerModelControls } from "@liveagent/ui/components/chat/ComposerModelControls";
+import {
+  ComposerRoleControl,
+  useComposerRole,
+} from "@liveagent/ui/components/chat/ComposerRoleControl";
 import { ContextUsageRing } from "@liveagent/ui/components/chat/ContextUsageRing";
 import { ClarifyPanel } from "@liveagent/ui/components/chat/clarify/ClarifyPanel";
 import type {
@@ -19,7 +30,6 @@ import type {
   RunClarifyTurn,
 } from "@liveagent/ui/components/chat/clarify/clarifyTypes";
 import { useClarifySession } from "@liveagent/ui/components/chat/clarify/useClarifySession";
-import { getUploadedFileTypeIcon } from "@liveagent/ui/components/chat/fileTypeIcons";
 import { useComposerImageAnnotation } from "@liveagent/ui/components/chat/image-annotation/useComposerImageAnnotation";
 import {
   MentionComposer,
@@ -33,31 +43,20 @@ import {
   ArrowUp,
   ChevronUp,
   Clock3,
-  FolderOpen,
   Lightbulb,
   Loader2,
   Maximize2,
   Mic,
   Minimize2,
-  Paperclip,
   Play,
-  Plus,
   Square,
   SquarePen,
   Trash2,
   WandSparkles,
 } from "@liveagent/ui/components/IconSet";
 import { Button } from "@liveagent/ui/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuTrigger,
-} from "@liveagent/ui/components/ui/dropdown-menu";
 import { LabelTooltip as RuntimeControlTooltip } from "@liveagent/ui/components/ui/label-tooltip";
 import { ShortcutTooltip } from "@liveagent/ui/components/ui/shortcut-tooltip";
-import { SwitchIndicator } from "@liveagent/ui/components/ui/switch";
 import { toast } from "@liveagent/ui/components/ui/toast-manager";
 import { useLocale } from "@liveagent/ui/i18n/index";
 import { requestCheckpointRewindLatest } from "@liveagent/ui/lib/chat/checkpointRewind";
@@ -74,6 +73,7 @@ import type { ConversationMentionReference } from "@liveagent/ui/lib/chat/mentio
 import { nextComposerPermissionMode } from "@liveagent/ui/lib/chat/permissionModes";
 import { readSendShortcut } from "@liveagent/ui/lib/chat/sendShortcut";
 import { useConversationMentions } from "@liveagent/ui/lib/chat/useConversationMentions";
+import { useRoleMentions } from "@liveagent/ui/lib/chat/useRoleMentions";
 import {
   clearActiveWorkspacePathDrag,
   getActiveWorkspacePathDrag,
@@ -101,6 +101,7 @@ import {
   type RefObject,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -109,119 +110,12 @@ import {
 } from "react";
 import { useEscapeToStopRun } from "../../lib/chat/escapeStopRun";
 import type { ReplacePendingUpload } from "../../lib/chat/uploadedFiles";
-import {
-  getUploadedImagePreviewCacheKey,
-  loadUploadedImagePreview,
-  readUploadedImagePreviewCache,
-  type UploadedImagePreviewLoader,
-} from "../../lib/chat/uploadedImagePreview";
+import type { UploadedImagePreviewLoader } from "../../lib/chat/uploadedImagePreview";
 import type { PendingUploadedFile } from "../../lib/chat/uploadTypes";
 import { useComposerShortcuts } from "../../lib/shortcuts/useComposerShortcuts";
 import { draftHasClarifiableText, prefersReducedMotion } from "./chatComposerBarUtils";
+import { PendingComposerAttachment } from "./PendingComposerAttachment";
 import { useComposerStt } from "./useComposerStt";
-
-function useComposerUploadedImagePreview(
-  file: PendingUploadedFile,
-  workdir: string,
-  loader?: UploadedImagePreviewLoader,
-) {
-  const shouldPreviewImage =
-    file.kind === "image" && typeof file.absolutePath === "string" && file.absolutePath.trim();
-  const cacheKey = shouldPreviewImage ? getUploadedImagePreviewCacheKey(workdir, file) : "";
-  const [imageSrc, setImageSrc] = useState<string | null | undefined>(() => {
-    if (!cacheKey) return null;
-    return readUploadedImagePreviewCache(workdir, file);
-  });
-
-  useEffect(() => {
-    if (!cacheKey) {
-      setImageSrc(null);
-      return;
-    }
-
-    const cached = readUploadedImagePreviewCache(workdir, file);
-    if (cached !== undefined) {
-      setImageSrc(cached);
-      return;
-    }
-    if (!loader) {
-      setImageSrc(null);
-      return;
-    }
-
-    let cancelled = false;
-    setImageSrc(undefined);
-    void loadUploadedImagePreview({ workspaceRoot: workdir, file, loader }).then((value) => {
-      if (!cancelled) setImageSrc(value);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [cacheKey, file, loader, workdir]);
-
-  return {
-    imageSrc: imageSrc ?? null,
-    isLoading: Boolean(cacheKey && loader) && imageSrc === undefined,
-  };
-}
-
-function PendingComposerAttachment(props: {
-  file: PendingUploadedFile;
-  workdir: string;
-  disabled: boolean;
-  removeLabel: string;
-  previewLabel: string;
-  closePreviewLabel: string;
-  imagePreviewLoader?: UploadedImagePreviewLoader;
-  onRemove: (relativePath: string) => void;
-  annotated?: boolean;
-  onAnnotate?: (file: PendingUploadedFile, imageSrc: string) => void;
-  onRevertAnnotation?: (file: PendingUploadedFile) => void;
-}) {
-  const {
-    file,
-    workdir,
-    disabled,
-    removeLabel,
-    previewLabel,
-    closePreviewLabel,
-    imagePreviewLoader,
-    onRemove,
-    annotated,
-    onAnnotate,
-    onRevertAnnotation,
-  } = props;
-  const { imageSrc, isLoading } = useComposerUploadedImagePreview(
-    file,
-    workdir,
-    imagePreviewLoader,
-  );
-  const TypeIcon = getUploadedFileTypeIcon(file);
-
-  return (
-    <ComposerAttachmentCard
-      file={file}
-      workspaceRoot={workdir}
-      fileName={file.fileName}
-      pathTitle={file.relativePath}
-      imageSrc={imageSrc}
-      isImageLoading={isLoading}
-      fallbackIcon={<TypeIcon className="size-4" />}
-      disabled={disabled}
-      removeLabel={removeLabel}
-      previewLabel={previewLabel}
-      closePreviewLabel={closePreviewLabel}
-      onRemove={() => onRemove(file.relativePath)}
-      onAnnotate={
-        onAnnotate && imageSrc && file.kind === "image"
-          ? () => onAnnotate(file, imageSrc)
-          : undefined
-      }
-      annotated={annotated}
-      onRevertAnnotation={onRevertAnnotation ? () => onRevertAnnotation(file) : undefined}
-    />
-  );
-}
 
 export type ChatQueueTurnPreview = {
   id: string;
@@ -430,7 +324,6 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
     isSending,
     isUploadingFiles,
     isInputDisabled,
-    sendBlockedReason = null,
     sttProvider = null,
     sttProviderConfigured,
     sttTransport,
@@ -444,7 +337,6 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
     commandHost,
     executionMode,
     hasModels,
-    currentModelLabel,
     modelOptions,
     selectedValue,
     chatRuntimeControls,
@@ -500,6 +392,7 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
     contextDisplayMode,
   } = props;
   const { t } = useLocale();
+  const { label: modelLabel, sendBlockedReason } = useComposerRole(props);
   const imageAnnotation = useComposerImageAnnotation({
     workdir,
     composerRef,
@@ -590,10 +483,15 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
   const uploadDisabled =
     isInputDisabled || stt.active || isUploadingFiles || !isAgentMode || !workdir;
   const conversationMentions = useConversationMentions(props, isAgentMode);
+  const mentionRoles = useRoleMentions(conversationId, isAgentMode);
   const controlsDisabled = isInputDisabled || stt.active;
-  // /model 无参数时打开模型弹层：弹层开关在这里受控，宿主没提供
-  // openModelPicker 时由本组件补上。
+  // /model 无参数时打开模型弹层：开关在这里受控，宿主没提供 openModelPicker 时由本组件补上。
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  // 手机 App：输入框只留“+”、语音和发送，其余控件在“+”展开的面板里。
+  const collapseControls = isPhoneApp();
+  const [controlsOpen, setControlsOpen] = useState(false);
+  // /model opens the picker without "+"; it needs its button on screen as an anchor.
+  const showControls = !collapseControls || controlsOpen || modelPickerOpen;
   const pendingUploadCountRef = useRef(pendingUploadedFiles.length);
   pendingUploadCountRef.current = pendingUploadedFiles.length;
   const modelPickerAvailable = hasModels && !controlsDisabled;
@@ -649,16 +547,14 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
     openModelPicker: modelPickerAvailable ? () => setModelPickerOpen(true) : undefined,
   });
   const canDropConversationReference = conversationMentions.enabled && !controlsDisabled && !hidden;
-  // "+"菜单不只有上传:plan 开关不依赖 workdir/上传状态,菜单触发键只按
-  // 最宽松的可用项禁用,各菜单项再单独按自身前置条件禁用。
+  // "+"菜单不只有上传:触发键只按最宽松的可用项禁用,各菜单项再按自身前置条件禁用。
   const composerAddMenuDisabled = isAgentMode ? controlsDisabled : uploadDisabled;
   const hasSendableDraft = !composerIsEmpty || pendingUploadedFiles.length > 0;
   const sendBlocked = Boolean(sendBlockedReason);
   const sendDisabled =
     isInputDisabled || sendBlocked || stt.active || isUploadingFiles || !hasSendableDraft;
   const canQueueDraftWhileSending = isSending && !sendDisabled;
-  // Mirrors the editor's send key preference; while a run streams the same
-  // button stops it, and Esc does too (useEscapeToStopRun below).
+  // The editor's send key; while a run streams this button stops it, as Esc does (below).
   const sendShortcutKeys = readSendShortcut() === "ctrlEnter" ? "Mod+Enter" : "Enter";
   const primaryActionTitle = canQueueDraftWhileSending
     ? t("chat.queue.addToQueue")
@@ -1181,6 +1077,7 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
     // 以已注册指令开头的草稿改走指令执行（发送按钮路径；Enter 在输入框内已拦截）。
     if (composerRef.current?.runCommandDraft()) return;
     setComposerExpanded(false);
+    setControlsOpen(false);
     onSend();
   }, [clarifyOpen, composerRef, onSend, sendBlockedReason, setComposerExpanded]);
 
@@ -1233,6 +1130,22 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
   }, []);
 
   const showComposerExpandToggle = isComposerExpanded || composerHasOverflow;
+
+  const controlsId = useId();
+  const addButton = { pendingCount: pendingUploadedFiles.length, uploading: isUploadingFiles };
+  const addActions: ComposerAddActions = {
+    uploadDisabled,
+    onPickFiles: onPickReadableFiles,
+    onPickFolder: onPickWorkspaceFolder,
+    planMode: isAgentMode
+      ? {
+          enabled: chatRuntimeControls.planModeEnabled,
+          disabled: controlsDisabled,
+          onToggle: () =>
+            onChatRuntimeControlsChange({ planModeEnabled: !chatRuntimeControls.planModeEnabled }),
+        }
+      : undefined,
+  };
 
   useEffect(() => {
     const hasQueuedTurns = queuedTurns.length > 0;
@@ -1727,7 +1640,11 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
                 pendingUploadedFiles.length > 0 ? "pt-1.5" : "pt-3",
                 isComposerExpanded && "min-h-0",
               )}
-              onFocusCapture={onPrepareChatRuntime}
+              onFocusCapture={() => {
+                // Make room for the on-screen keyboard.
+                setControlsOpen(false);
+                onPrepareChatRuntime?.();
+              }}
               onInput={handleComposerInput}
             >
               <MentionComposer
@@ -1746,6 +1663,7 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
                 searchConversations={conversationMentions.search}
                 currentConversationId={conversationId}
                 mentionApps={mentionApps}
+                mentionRoles={mentionRoles}
                 commandHost={effectiveCommandHost}
                 onCycleMode={canCycleMode ? handleCycleMode : undefined}
                 className={cn(
@@ -1761,104 +1679,21 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
 
             <div className="relative flex items-center justify-between gap-2 px-3 pb-2 pt-0.5">
               <div className="flex min-w-0 flex-1 items-center gap-1">
-                <DropdownMenu>
-                  <ShortcutTooltip label={addMenuTooltip} triggerDisabled={composerAddMenuDisabled}>
-                    <DropdownMenuTrigger
-                      render={
-                        <button
-                          type="button"
-                          disabled={composerAddMenuDisabled}
-                          aria-label={addMenuTooltip}
-                          className={cn(
-                            "composer-toolbar-action relative inline-flex size-8 shrink-0 items-center justify-center",
-                            "rounded-full outline-hidden transition-colors",
-                            "hover:bg-muted/60 focus-visible:bg-muted/60 data-[popup-open]:bg-muted/60",
-                            "disabled:pointer-events-none disabled:opacity-40",
-                            pendingUploadedFiles.length > 0
-                              ? "text-info hover:text-info"
-                              : "text-muted-foreground hover:text-foreground",
-                          )}
-                        />
-                      }
-                    >
-                      {isUploadingFiles ? (
-                        <Loader2 className="size-4 animate-spin" />
-                      ) : (
-                        <Plus className="size-4" />
-                      )}
-                      {pendingUploadedFiles.length > 0 ? (
-                        <span
-                          aria-hidden
-                          className={cn(
-                            "absolute -right-0.5 -top-0.5 flex h-15px min-w-15px items-center justify-center",
-                            "rounded-full bg-info px-3px",
-                            "text-tiny font-semibold leading-none text-info-foreground shadow-ui-chatcomposerbar-41",
-                            "dark:shadow-ui-chatcomposerbar-42",
-                          )}
-                        >
-                          {pendingUploadedFiles.length}
-                        </span>
-                      ) : null}
-                    </DropdownMenuTrigger>
-                  </ShortcutTooltip>
-                  <DropdownMenuContent
-                    variant="soft"
-                    className="flex w-60 flex-col overflow-hidden"
-                    side="top"
-                    align="start"
-                  >
-                    <DropdownMenuLabel>{t("chat.upload.addSection")}</DropdownMenuLabel>
-                    <DropdownMenuItem
-                      onSelect={onPickReadableFiles}
-                      disabled={uploadDisabled}
-                      className="gap-2"
-                    >
-                      <Paperclip className="size-3.5 shrink-0 text-muted-foreground" />
-                      <span className="font-medium leading-5">{t("chat.upload.files")}</span>
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onSelect={onPickWorkspaceFolder}
-                      disabled={uploadDisabled}
-                      className="gap-2"
-                    >
-                      <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" />
-                      <span className="font-medium leading-5">{t("chat.upload.folder")}</span>
-                    </DropdownMenuItem>
-                    {isAgentMode ? (
-                      // 计划模式开关行:整行即开关,右侧迷你 switch 呈现状态。
-                      // closeOnClick=false 让切换就地生效——开关动画可见,菜单
-                      // 不弹跳;行为说明降为 hover 提示,不再挤占行内小字。
-                      <DropdownMenuItem
-                        closeOnClick={false}
-                        role="menuitemcheckbox"
-                        aria-checked={chatRuntimeControls.planModeEnabled}
-                        title={t("chat.runtime.planModeHint")}
-                        onSelect={() =>
-                          onChatRuntimeControlsChange({
-                            planModeEnabled: !chatRuntimeControls.planModeEnabled,
-                          })
-                        }
-                        className="gap-2"
-                      >
-                        <Lightbulb
-                          className={cn(
-                            "size-3.5 shrink-0 transition-colors",
-                            chatRuntimeControls.planModeEnabled
-                              ? "text-info"
-                              : "text-muted-foreground",
-                          )}
-                        />
-                        <span className="min-w-0 flex-1 truncate font-medium leading-5">
-                          {t("chat.runtime.planModeTitle")}
-                        </span>
-                        <SwitchIndicator
-                          className="ml-auto"
-                          checked={chatRuntimeControls.planModeEnabled}
-                        />
-                      </DropdownMenuItem>
-                    ) : null}
-                  </DropdownMenuContent>
-                </DropdownMenu>
+                {collapseControls ? (
+                  <ComposerPanelToggle
+                    {...addButton}
+                    open={showControls}
+                    panelId={controlsId}
+                    onToggle={() => setControlsOpen((open) => !open)}
+                  />
+                ) : (
+                  <ComposerAddMenu
+                    {...addButton}
+                    actions={addActions}
+                    tooltip={addMenuTooltip}
+                    disabled={composerAddMenuDisabled}
+                  />
+                )}
 
                 {/* 计划模式开启指示(Codex 风格 pill):一眼可见,点击即关。 */}
                 {isAgentMode && chatRuntimeControls.planModeEnabled ? (
@@ -1879,7 +1714,7 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
                   </button>
                 ) : null}
 
-                {clarifyEnabled ? (
+                {clarifyEnabled && !collapseControls ? (
                   <RuntimeControlTooltip label={t("chat.clarify.title")}>
                     <button
                       type="button"
@@ -1998,17 +1833,44 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
           </div>
 
           <div
+            id={controlsId}
+            hidden={!showControls}
             className={cn(
-              "composer-control-deck relative z-0 flex min-h-9 shrink-0 items-center justify-between",
-              "gap-2 bg-muted px-3 py-1",
+              "composer-control-deck relative z-0 min-h-9 shrink-0 bg-muted",
+              collapseControls
+                ? cn(showControls && "grid grid-cols-2 gap-1 p-2", COMPOSER_PANEL_CLASS)
+                : "flex items-center justify-between gap-2 px-3 py-1",
             )}
           >
-            <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-clip">
+            {collapseControls ? (
+              <ComposerPanelActions
+                actions={addActions}
+                onClose={() => setControlsOpen(false)}
+                clarify={
+                  clarifyEnabled
+                    ? { disabled: clarifyButtonDisabled, onSelect: handleClarifyToggle }
+                    : undefined
+                }
+              />
+            ) : null}
+            <div
+              className={
+                collapseControls
+                  ? "contents"
+                  : "flex min-w-0 flex-1 items-center gap-1 overflow-x-clip"
+              }
+            >
               {/* The mode notice floats over the controls beside the picker
                   instead of pushing them out of a narrow deck. */}
-              <span className="relative flex shrink-0 items-center">
+              <span
+                className={cn(
+                  "relative flex items-center",
+                  collapseControls ? "min-w-0" : "shrink-0",
+                )}
+              >
                 {commandSafetyMode && onCommandSafetyModeChange ? (
                   <CommandSafetyModeSelector
+                    showLabel={collapseControls}
                     value={commandSafetyMode}
                     disabled={controlsDisabled || !isAgentMode}
                     onChange={onCommandSafetyModeChange}
@@ -2036,10 +1898,20 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
                 </span>
               </span>
 
+              <ComposerRoleControl
+                conversationId={conversationId}
+                isSending={isSending}
+                disabled={controlsDisabled}
+                modelOptions={modelOptions}
+                selectedValue={selectedValue}
+                onSelectModel={onSelectModel}
+                onChatRuntimeControlsChange={onChatRuntimeControlsChange}
+              />
+
               <ComposerModelControls
                 executionMode={executionMode}
                 hasModels={hasModels}
-                currentModelLabel={currentModelLabel}
+                currentModelLabel={modelLabel}
                 modelOptions={modelOptions}
                 selectedValue={selectedValue}
                 chatRuntimeControls={chatRuntimeControls}
@@ -2054,16 +1926,19 @@ export const ChatComposerBar = memo(function ChatComposerBar(props: ChatComposer
                 onOpenChange={setModelPickerOpen}
               />
 
-              <GitBranchSelector
-                workdir={workdir}
-                gitClient={gitClient}
-                workspaceActivityClient={workspaceActivityClient}
-                disabled={controlsDisabled}
-                canWrite={gitWriteEnabled}
-                disabledMessage={gitDisabledMessage}
-                onOpenWorktree={onOpenWorktree}
-                onWorktreeRemoved={onWorktreeRemoved}
-              />
+              {/* The panel only lists what works: there is no Git on a phone. */}
+              {!collapseControls || gitWriteEnabled ? (
+                <GitBranchSelector
+                  workdir={workdir}
+                  gitClient={gitClient}
+                  workspaceActivityClient={workspaceActivityClient}
+                  disabled={controlsDisabled}
+                  canWrite={gitWriteEnabled}
+                  disabledMessage={gitDisabledMessage}
+                  onOpenWorktree={onOpenWorktree}
+                  onWorktreeRemoved={onWorktreeRemoved}
+                />
+              ) : null}
             </div>
 
             {contextDisplayMode === "ring" || contextDisplayMode === "both" ? (

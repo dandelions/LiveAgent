@@ -184,7 +184,19 @@ func (m *Manager) ingestChatControl(agentID, requestID string, control *gatewayv
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	conversationID := s.resolveConversationLocked(agentID, runID, strings.TrimSpace(control.GetConversationId()), now)
+	conversationID := strings.TrimSpace(control.GetConversationId())
+	if controlType == "claimed" && conversationID == "" {
+		if pending := s.pendingRuns[agentScopedKey(agentID, runID)]; pending != nil && pending.roleDraft {
+			if !pending.claimed {
+				pending.claimed = true
+				s.fireCommandUpdateLocked(ChatCommandUpdate{
+					AgentID: agentID, RunID: runID, ClientRequestID: pending.clientRequestID, Phase: "preparing",
+				})
+			}
+			return
+		}
+	}
+	conversationID = s.resolveConversationLocked(agentID, runID, conversationID, now)
 	if conversationID == "" {
 		// A control for a run the gateway has no conversation for yet (the
 		// binding signal must carry a conversation id); ignore.
@@ -235,13 +247,34 @@ func (m *Manager) ingestChatControl(agentID, requestID string, control *gatewayv
 				return
 			}
 		}
-		s.runFinishedLocked(stream, runID, controlType, errorCode, message, nil, now)
+		s.runFinishedLocked(stream, runID, controlType, errorCode, message, runFailureExtra(controlType, control.GetErrorDetail()), now)
 	case "queued_in_gui":
 		s.markRunQueuedInGUILocked(stream, runID, now)
 	case "accepted", "delivered", "claimed", "starting":
 		record := s.runRecordLocked(agentID, runID, conversationID)
 		s.markRunQueuedLocked(stream, runID, record.clientRequestID, now)
 	}
+}
+
+// runFailureExtra is the run_finished payload a failed control adds: the
+// backend's classification of the failure, in K-brain's own field names. Peers
+// that send no detail (or a detail without a kind) add nothing.
+func runFailureExtra(controlType string, detail *gatewayv2.ChatErrorDetail) map[string]any {
+	kind := strings.TrimSpace(detail.GetKind())
+	if controlType != "failed" || kind == "" {
+		return nil
+	}
+	out := map[string]any{"kind": kind}
+	if status := detail.GetUpstreamStatus(); status > 0 {
+		out["upstream_status"] = status
+	}
+	if message := strings.TrimSpace(detail.GetProviderMessage()); message != "" {
+		out["provider_message"] = message
+	}
+	if stage := strings.TrimSpace(detail.GetStage()); stage != "" {
+		out["stage"] = stage
+	}
+	return map[string]any{"error_detail": out}
 }
 
 // markRunQueuedInGUILocked handles a command the desktop app parked in its

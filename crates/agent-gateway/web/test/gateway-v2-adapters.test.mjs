@@ -49,6 +49,131 @@ test("chat command payload normalizes conversation references before transport",
   ]);
 });
 
+test("a child conversation's first message carries its parent to the desktop", () => {
+  const command = socketShared.buildChatCommandPayload({
+    type: "chat.submit",
+    message: "first turn",
+    parentConversationId: " conversation-parent ",
+  });
+  assert.equal(command.payload.parent_conversation_id, "conversation-parent");
+  const plain = socketShared.buildChatCommandPayload({ type: "chat.submit", message: "hi" });
+  assert.equal(plain.payload.parent_conversation_id, "");
+
+  const frame = decodeClientFrame(encodeRequestFrame("req-child", "chat.command", command, "agent-a"));
+  assert.equal(frame.payload.case, "chatCommand");
+  assert.equal(frame.payload.value.request.parentConversationId, "conversation-parent");
+  const plainFrame = decodeClientFrame(
+    encodeRequestFrame("req-plain", "chat.command", plain, "agent-a"),
+  );
+  assert.equal(plainFrame.payload.value.request.parentConversationId, "");
+});
+
+test("conversation summaries keep the child-session relation in snake_case", () => {
+  const decoded = decodeServerFrame(
+    roundtrip(
+      serverFrame({
+        request_id: "history-1",
+        agent_id: "agent-1",
+        agent_response: {
+          request_id: "history-1",
+          history_list_resp: {
+            conversations: [
+              { id: "parent", title: "Parent" },
+              { id: "child", title: "Child", parent_id: "parent", origin: "user", depth: 1 },
+            ],
+            total_count: 2,
+          },
+        },
+      }),
+    ),
+    { agentOnline: true },
+  );
+  assert.equal(decoded.kind, "response");
+  const [parent, child] = decoded.payload.conversations;
+  assert.equal(parent.parent_id, "");
+  assert.equal(parent.origin, "");
+  assert.equal(parent.depth, 0);
+  assert.equal(child.parent_id, "parent");
+  assert.equal(child.origin, "user");
+  assert.equal(child.depth, 1);
+});
+
+test("a new conversation's first message carries its role (role_id)", () => {
+  const command = socketShared.buildChatCommandPayload({
+    type: "chat.submit",
+    message: "first turn",
+    roleId: " role-1 ",
+  });
+  assert.equal(command.payload.role_id, "role-1");
+  const plain = socketShared.buildChatCommandPayload({ type: "chat.submit", message: "hi" });
+  assert.equal(plain.payload.role_id, "");
+  const frame = decodeClientFrame(encodeRequestFrame("req-role", "chat.command", command, "agent-a"));
+  assert.equal(frame.payload.value.request.roleId, "role-1");
+  const plainFrame = decodeClientFrame(
+    encodeRequestFrame("req-plain", "chat.command", plain, "agent-a"),
+  );
+  assert.equal(plainFrame.payload.value.request.roleId, "");
+});
+
+test("roles named with @ travel as referenced_roles: IDs only, each once, at most eight", () => {
+  const named = [
+    { id: "backend", name: "Backend" },
+    { id: "backend", name: "again" },
+    { id: "bad id", name: "x" },
+    ...Array.from({ length: 10 }, (_, index) => ({ id: `r${index}`, name: `R${index}` })),
+  ];
+  const command = socketShared.buildChatCommandPayload({
+    type: "chat.submit",
+    message: "ask [role: Backend](role:backend)",
+    referencedRoles: named,
+  });
+  assert.deepEqual(command.payload.referenced_roles.slice(0, 2), [{ id: "backend" }, { id: "r0" }]);
+  assert.equal(command.payload.referenced_roles.length, 8);
+  const frame = decodeClientFrame(encodeRequestFrame("req-roles", "chat.command", command, "agent-a"));
+  assert.deepEqual(
+    frame.payload.value.request.referencedRoles.map((role) => role.id),
+    ["backend", "r0", "r1", "r2", "r3", "r4", "r5", "r6"],
+  );
+  // The conversation references still travel next to them.
+  const plain = socketShared.buildChatCommandPayload({
+    type: "chat.submit",
+    message: "hi",
+    referencedConversations: [{ id: "c-1", title: "Earlier" }],
+  });
+  assert.deepEqual(plain.payload.referenced_roles, []);
+  const plainFrame = decodeClientFrame(
+    encodeRequestFrame("req-plain-roles", "chat.command", plain, "agent-a"),
+  );
+  assert.deepEqual(plainFrame.payload.value.request.referencedRoles, []);
+  assert.equal(plainFrame.payload.value.request.referencedConversations[0].id, "c-1");
+});
+
+test("conversation summaries carry the role snapshot as role_json", () => {
+  const role = JSON.stringify({ id: "role-1", name: "Reviewer", access: "readonly" });
+  const decoded = decodeServerFrame(
+    roundtrip(
+      serverFrame({
+        request_id: "history-2",
+        agent_id: "agent-1",
+        agent_response: {
+          request_id: "history-2",
+          history_list_resp: {
+            conversations: [
+              { id: "plain", title: "Plain" },
+              { id: "with-role", title: "Role", role_json: role },
+            ],
+            total_count: 2,
+          },
+        },
+      }),
+    ),
+    { agentOnline: true },
+  );
+  const [plain, withRole] = decoded.payload.conversations;
+  assert.equal(plain.role_json, "");
+  assert.equal(withRole.role_json, role);
+});
+
 test("provider model requests carry the stored provider identity to the desktop", () => {
   const encoded = encodeRequestFrame(
     "provider-models-1",
@@ -905,4 +1030,117 @@ test("usage stats requests carry days and time zone; unsupported answers are not
   assert.equal(ready.kind, "response");
   assert.deepEqual(ready.payload, { available: true, stats });
   assert.deepEqual(response({ unsupported: true }).payload, { available: false });
+});
+
+test("provider probe requests carry the discovery draft plus the chat model", () => {
+  const request = decodeClientFrame(
+    encodeRequestFrame(
+      "probe-1",
+      "provider.probe",
+      {
+        type: " codex ",
+        base_url: "https://relay.example.com/v1",
+        api_key: "",
+        use_system_proxy: true,
+        models_url: "https://relay.example.com/models",
+        provider_id: "provider-a",
+        is_full_url: false,
+        custom_headers: [{ key: " X-Org ", value: "acme" }],
+        request_format: "openai-completions",
+        model: " gpt-test ",
+      },
+      "agent-1",
+    ),
+  );
+  assert.equal(request.agentId, "agent-1");
+  assert.equal(request.payload.value.payload.case, "providerProbe");
+  const probe = request.payload.value.payload.value;
+  assert.deepEqual(
+    {
+      providerType: probe.providerType,
+      baseUrl: probe.baseUrl,
+      apiKey: probe.apiKey,
+      useSystemProxy: probe.useSystemProxy,
+      modelsUrl: probe.modelsUrl,
+      providerId: probe.providerId,
+      isFullUrl: probe.isFullUrl,
+      headers: probe.customHeaders.headers.map(({ name, value }) => ({ name, value })),
+      requestFormat: probe.requestFormat,
+      model: probe.model,
+      checkOnly: probe.checkOnly,
+    },
+    {
+      providerType: "codex",
+      baseUrl: "https://relay.example.com/v1",
+      apiKey: "",
+      useSystemProxy: true,
+      modelsUrl: "https://relay.example.com/models",
+      providerId: "provider-a",
+      isFullUrl: false,
+      headers: [{ name: "X-Org", value: "acme" }],
+      requestFormat: "openai-completions",
+      model: "gpt-test",
+      checkOnly: false,
+    },
+  );
+
+  // A draft that names neither stays three-state, so the desktop keeps the saved values.
+  const bare = decodeClientFrame(
+    encodeRequestFrame("probe-2", "provider.probe", { type: "codex", base_url: "https://h/v1" }, "agent-1"),
+  ).payload.value.payload.value;
+  assert.equal(bare.isFullUrl, undefined);
+  assert.equal(bare.customHeaders, undefined);
+  assert.equal(bare.model, "");
+
+  const check = decodeClientFrame(
+    encodeRequestFrame("probe-3", "provider.probe.check", { type: "codex" }, "agent-1"),
+  ).payload.value.payload;
+  assert.equal(check.case, "providerProbe");
+  assert.equal(check.value.checkOnly, true);
+  assert.equal(check.value.providerType, "");
+});
+
+test("provider probe and diagnostics log answers keep K-brain's JSON; unsupported is not an error", () => {
+  const response = (agent_response) =>
+    decodeServerFrame(
+      roundtrip(
+        serverFrame({
+          request_id: "diag-1",
+          agent_id: "agent-1",
+          agent_response: { request_id: "diag-1", ...agent_response },
+        }),
+      ),
+      { agentOnline: true },
+    );
+
+  const probe = {
+    providerId: "provider-a",
+    endpoint: "https://relay.example.com",
+    addressClass: "public",
+    proxy: { mode: "managed", route: "direct", useSystemProxy: false },
+    steps: [{ name: "tls", ok: false, skipped: false, errorCode: "unreachable" }],
+    ok: false,
+  };
+  const ready = response({ provider_probe_resp: { probe_json: JSON.stringify(probe) } });
+  assert.equal(ready.kind, "response");
+  assert.deepEqual(ready.payload, { available: true, probe });
+  assert.deepEqual(response({ provider_probe_resp: {} }).payload, { available: true, probe: null });
+  assert.deepEqual(response({ provider_probe_resp: { unsupported: true } }).payload, {
+    available: false,
+  });
+
+  const request = decodeClientFrame(
+    encodeRequestFrame("logs-1", "diagnostics.logs", { anything: 1 }, "agent-1"),
+  );
+  assert.equal(request.payload.value.payload.case, "diagnosticsLogs");
+  const logs = {
+    files: [{ name: "k-brain.log", content: "line\n", truncated: true, originalBytes: 859552 }],
+  };
+  assert.deepEqual(response({ diagnostics_logs_resp: { logs_json: JSON.stringify(logs) } }).payload, {
+    available: true,
+    logs,
+  });
+  assert.deepEqual(response({ diagnostics_logs_resp: { unsupported: true } }).payload, {
+    available: false,
+  });
 });

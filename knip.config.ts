@@ -164,7 +164,7 @@ export default {
   // unplugin-icons virtual modules.
   ignoreUnresolved: ["^~icons/"],
   // Tools the scripts call that are not npm binaries.
-  ignoreBinaries: ["mise", "rustc", "tauri", "cargo", "go", "buf", "protoc", "xvfb-run", "dbus-run-session"],
+  ignoreBinaries: ["mise", "rustc", "tauri", "cargo", "go", "buf", "protoc", "xvfb-run", "dbus-run-session", "adb"],
   workspaces: {
     ".": {
       entry: ["scripts/**/*.mjs", "crates/agent-gateway/test/**/*.{mjs,js}"],
@@ -184,8 +184,15 @@ export default {
       project: ["src/**/*.{ts,tsx}", "perf/**/*.{mjs,ts,tsx}", "test/**/*.{mjs,js}"],
       // @svgr/*: loaded by unplugin-icons through local-pkg (see
       // pnpm-workspace.yaml packageExtensions). remend: test-only, resolved
-      // through the shared UI package.
-      ignoreDependencies: ["@svgr/core", "@svgr/plugin-jsx", "remend"],
+      // through the shared UI package. kubai-icons*: test-only here (the role
+      // avatar tests mock them by name); the shared UI package imports them.
+      ignoreDependencies: [
+        "@svgr/core",
+        "@svgr/plugin-jsx",
+        "remend",
+        "kubai-icons",
+        "kubai-icons-react",
+      ],
     },
     "crates/agent-gui/e2e": {
       entry: ["wdio.conf.mjs", "specs/**/*.mjs", "scripts/*.mjs"],

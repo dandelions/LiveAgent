@@ -881,6 +881,7 @@ export function useChatTurnQueue(params: UseChatTurnQueueParams) {
           payload.referencedConversations,
           targetConversationId,
         ),
+        payload.referencedRoles,
       ),
       uploadedFiles,
       executionMode,
@@ -1086,6 +1087,7 @@ export function useChatTurnQueue(params: UseChatTurnQueueParams) {
         }
         const outcome = answerToolApproval(itemId, parsed.decision, {
           conversationId,
+          approvalId: parsed.approvalId,
           scope: parsed.scope,
           reason: parsed.reason,
         });

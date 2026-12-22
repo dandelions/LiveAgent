@@ -117,6 +117,7 @@ LiveAgent is a **local-first** AI agent desktop client. It deeply integrates lar
 ### 🌐 Remote Gateway
 
 - **Access from any browser** — Go gateway (WebSocket + Protobuf) with a WebUI for remotely controlling the local agent
+- **Phone apps** — the Android app bundles K-brain and runs on its own; the iOS app connects to your own Gateway (iOS is currently [built from source](docs/architecture/mobile.md))
 - **Disconnect recovery** — a bounded seq window replays short outages, with desktop-side persistence as the safety net
 
 ---
@@ -132,6 +133,7 @@ Installers are automatically built, signed, and published by GitHub Actions — 
 | macOS | Both Intel (x64) and Apple Silicon (aarch64) architectures |
 | Windows | x64; requires the WebView2 runtime (bundled with Windows 11) |
 | Linux | x86_64; requires WebKitGTK 4.1 (Ubuntu 22.04+ / Debian 12+, etc.) |
+| Android | 64-bit ARM (arm64), Android 8 or later |
 
 ### macOS
 
@@ -161,6 +163,12 @@ Choose by distribution from [Releases](https://github.com/Stack-Cairn/LiveAgent/
 | AppImage | Any distribution | `chmod +x`, then run directly |
 | DEB | Debian / Ubuntu family | `sudo dpkg -i LiveAgent-<version>-Linux-x86_64.deb` |
 | RPM | Fedora / openSUSE family | `sudo rpm -i LiveAgent-<version>-Linux-x86_64.rpm` |
+
+### Android
+
+Download `LiveAgent-<version>-Android-arm64.apk` from [Releases](https://github.com/Stack-Cairn/LiveAgent/releases/latest), open it on the phone and allow installing from this source. Newer versions install over older ones and keep your data.
+
+> K-brain is included, no Gateway needed. Git, Node and Python are not available on the phone.
 
 ### Need Remote Access? Deploy the Gateway
 
@@ -302,6 +310,8 @@ Expand the Development Guide below for the full set of Make commands.
 | `make desktop-build-macos-release` | macOS signed release build |
 | `make build-linux` | Linux amd64 gateway |
 | `make build-linux-arm` | Linux arm64 gateway |
+| `make mobile-android-debug` | Build the Android debug APK |
+| `make mobile-ios-simulator` | Build the iOS app for the simulator (macOS) |
 | `make proto` | Regenerate Protobuf code |
 | `make clean` | Clean build artifacts |
 
@@ -327,11 +337,13 @@ LiveAgent/
 │   │   │   └── prompt/           #   System prompt templates
 │   │   └── src-tauri/            # Rust backend (Tauri)
 │   │
-│   └── agent-gateway/            # Go gateway service
-│       ├── cmd/gateway/          #   Entry point
-│       ├── internal/             #   Core implementation
-│       ├── proto/v2/             #   Protobuf definitions
-│       └── web/                  #   Embedded WebUI
+│   ├── agent-gateway/            # Go gateway service
+│   │   ├── cmd/gateway/          #   Entry point
+│   │   ├── internal/             #   Core implementation
+│   │   ├── proto/v2/             #   Protobuf definitions
+│   │   └── web/                  #   Embedded WebUI
+│   │
+│   └── agent-mobile/             # Android (Kotlin) and iOS (Swift) apps
 │
 ├── docs/                         # Project docs
 │   ├── architecture/             #   Architecture design

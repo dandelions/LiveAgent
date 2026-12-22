@@ -79,6 +79,8 @@ message GatewayEnvelope {
     HistoryResyncRequest history_resync = 110;
     PermissionRulesRequest permission_rules = 111;
     UsageStatsRequest usage_stats = 112;
+    ProviderProbeRequest provider_probe = 113;
+    DiagnosticsLogsRequest diagnostics_logs = 114;
   }
 
   // Legacy tunnel control/frame payloads (pre-rewrite protocol) and the
@@ -174,6 +176,8 @@ message AgentEnvelope {
     HistorySyncSnapshot history_sync_snapshot = 118;
     PermissionRulesResponse permission_rules_resp = 119;
     UsageStatsResponse usage_stats_resp = 120;
+    ProviderProbeResponse provider_probe_resp = 121;
+    DiagnosticsLogsResponse diagnostics_logs_resp = 122;
   }
 
   // Legacy tunnel control/frame payloads (pre-rewrite protocol) and the
@@ -759,6 +763,19 @@ message ChatRequest {
   // means the project inherits the global MCP settings; present with no ids
   // means the run offers no MCP server.
   ChatMcpServerSelection mcp_servers = 17;
+  // Parent of a child conversation started from the WebUI. Only meaningful on
+  // the first turn of a new conversation; the desktop records the relation and
+  // K-brain creates the session under that parent.
+  string parent_conversation_id = 18;
+  // Role of a new conversation (K-brain session_roles), from /v1/roles. Only
+  // meaningful on the first turn; the session keeps the role it was created
+  // with, so later turns and existing conversations ignore it.
+  string role_id = 19;
+  // Roles the user named with the WebUI @ menu (K-brain agent_roles): only the
+  // structured picks, never role tokens in the text. The desktop checks them
+  // again against its role table; a desktop that does not know the field
+  // ignores it and the message names no role. At most 8, each ID once.
+  repeated ChatRoleReference referenced_roles = 20;
 }
 
 message ChatMcpServerSelection {
@@ -844,6 +861,21 @@ message ChatControlEvent {
   string error_code = 7;
   string message = 8;
   int64 seq = 9;
+  // K-brain's own classification of a failed run (`error_detail` on run.failed).
+  // Only set on a "failed" control; older peers leave it out.
+  ChatErrorDetail error_detail = 10;
+}
+
+// Mirrors K-brain's `error_detail`. Every field is optional: kind is the
+// machine-readable reason (invalid_api_key, unreachable, ...), upstream_status
+// the provider's HTTP status (0 when it gave none), provider_message its short
+// redacted text, stage where the request failed (dns, connect, tls, proxy,
+// http, stream; empty when K-brain could not tell).
+message ChatErrorDetail {
+  string kind = 1;
+  int32 upstream_status = 2;
+  string provider_message = 3;
+  string stage = 4;
 }
 
 message ChatRuntimeSnapshot {
@@ -916,6 +948,29 @@ message ConversationSummary {
   int64 pinned_at = 11;
   bool is_shared = 12;
   string selected_model_json = 13;
+  // Child-session relation. parent_id uses the same id space as id; empty for
+  // top-level conversations. origin is "user" or "model"; depth is 0 at top.
+  string parent_id = 14;
+  string origin = 15;
+  int32 depth = 16;
+  // Child-session reports the parent's model has not seen yet (K-brain
+  // child_reports), without their text. child_reports_held: the reports wait
+  // for the user's next message instead of starting a run by themselves.
+  repeated ChildReportRef pending_child_reports = 17;
+  bool child_reports_held = 18;
+  // The role the session was created with (K-brain session_roles), as JSON
+  // {"id","name","avatar":{"glyph","color"}?,"access":"readonly"?}, without
+  // its prompt; empty when the session has none. It never changes.
+  string role_json = 19;
+}
+
+// One child-session report: session_id is the child's backend (K-brain)
+// session id; state is "completed", "failed" or "cancelled" (later backends
+// may add values).
+message ChildReportRef {
+  string session_id = 1;
+  string title = 2;
+  string state = 3;
 }
 
 message HistoryGetRequest {
@@ -1607,6 +1662,43 @@ message ProviderModelsResponse {
   string models_json = 1;
 }
 
+// 连接探测（服务商设置的“测试连接”）：字段 1-9 与 ProviderModelsRequest 同义，
+// 由 K-brain 的 POST /v1/settings/providers/{id}/probe 执行，走与对话请求相同的
+// TLS 与代理路径。
+message ProviderProbeRequest {
+  string provider_type = 1;
+  string base_url = 2;
+  string api_key = 3;
+  bool use_system_proxy = 4;
+  string models_url = 5;
+  string provider_id = 6;
+  optional bool is_full_url = 7;
+  ProviderCustomHeaders custom_headers = 8;
+  string request_format = 9;
+  // 对话步骤使用的模型；空串由 K-brain 取该服务商第一个启用的模型。
+  string model = 10;
+  // true 时只回答后端是否支持探测（unsupported），不发任何网络请求。
+  bool check_only = 11;
+}
+
+message ProviderProbeResponse {
+  // K-brain 的探测应答 JSON 原样返回；unsupported 为 true 或 check_only 时为空。
+  string probe_json = 1;
+  // K-brain 没有 capabilities.provider_probe（旧后端，接口 404）。
+  bool unsupported = 2;
+}
+
+// 诊断导出：K-brain 进程内脱敏后的日志尾部（GET /v1/diagnostics/logs）。
+message DiagnosticsLogsRequest {}
+
+message DiagnosticsLogsResponse {
+  // K-brain 的应答 JSON 原样返回（{"files":[{name,content,truncated,originalBytes}]}）；
+  // unsupported 为 true 时为空。
+  string logs_json = 1;
+  // K-brain 没有 capabilities.diagnostics_logs（旧后端，接口 404）。
+  bool unsupported = 2;
+}
+
 message ProviderUsageRequest {
   string provider_id = 1;
   bool refresh = 2;
@@ -1785,6 +1877,11 @@ message ChatConversationReference {
   string title = 2;
   string cwd = 3;
   int64 updated_at = 4;
+}
+
+// A role named in a chat request: its K-brain role ID (1-64 of [A-Za-z0-9_-]).
+message ChatRoleReference {
+  string id = 1;
 }
 
 // Planning payloads use the validated Rust/TypeScript domain contract.

@@ -20,7 +20,6 @@ import type {
   MentionComposerHandle,
 } from "@liveagent/ui/components/chat/MentionComposer";
 import { TaskProgressBar } from "@liveagent/ui/components/chat/TaskProgressBar";
-import { ToolApprovalBar } from "@liveagent/ui/components/chat/ToolApprovalBar";
 import { ChevronDown, Loader2 } from "@liveagent/ui/components/IconSet";
 import { ScrollArea } from "@liveagent/ui/components/ui/scroll-area";
 import { useLocale } from "@liveagent/ui/i18n/index";
@@ -31,12 +30,11 @@ import {
 } from "@liveagent/ui/lib/chat/checkpointRewind";
 import type { ComposerCommandHost } from "@liveagent/ui/lib/chat/composerCommands";
 import { deriveContextUsageTokens } from "@liveagent/ui/lib/chat/contextUsage";
-import type { ConversationMentionReference } from "@liveagent/ui/lib/chat/mentionReferences";
+import type {
+  ConversationMentionReference,
+  RoleMentionReference,
+} from "@liveagent/ui/lib/chat/mentionReferences";
 import { selectLatestTaskProgress } from "@liveagent/ui/lib/chat/taskProgress";
-import {
-  pendingToolApprovalFromToolCall,
-  type RemoteToolApprovalItem,
-} from "@liveagent/ui/lib/chat/toolApprovalArgs";
 import {
   mergePendingUploadedFiles,
   type PendingUploadedFile,
@@ -45,6 +43,7 @@ import { useScrollFollow } from "@liveagent/ui/lib/chat-scroll/useScrollFollow";
 import { useThinkingLiveVersion } from "@liveagent/ui/lib/models/useThinkingLive";
 import { useWebSearchFallbackVersion } from "@liveagent/ui/lib/providers/useWebSearchFallbackState";
 import { cn } from "@liveagent/ui/lib/shared/utils";
+import type { SidebarConversation } from "@liveagent/ui/lib/sidebar/types";
 import { toTrajectoryMessages } from "@liveagent/ui/lib/trajectory/transcriptMessages";
 import {
   ChatComposerBar,
@@ -69,8 +68,8 @@ import type { createGatewayTrajectoryHost } from "@/agent-ui-adapters/trajectory
 import { GatewayTranscript } from "@/components/GatewayTranscript";
 import { executeClarifyPromptTurn } from "@/lib/chat/clarifyPromptTurn";
 import { trimLeadingHeadlessEntries } from "@/lib/chat/historyWindow";
+import { retainTranscriptStream } from "@/lib/chat/stream/retainTranscriptStream";
 import type { TranscriptStoreRegistry } from "@/lib/chat/stream/useConversationChat";
-import { submitToolApprovalDecision } from "@/lib/chat/toolApprovalBridge";
 import type { GatewayWebSocketClient } from "@/lib/gatewaySocket";
 import { parseHistoryMessagesJsonAsync } from "@/lib/historyParser";
 import { toModelValue } from "@/lib/providers/llm";
@@ -100,6 +99,7 @@ import {
   HISTORY_DETAIL_LOAD_EARLIER_PAGE_MESSAGES,
 } from "../constants";
 import { isLocalDraftConversationId } from "../gatewayLocalDraft";
+import { useGatewayFamilyApprovals } from "../hooks/useGatewayFamilyApprovals";
 import { TrajectoryView } from "../lazySurfaces";
 import type { SendChatFn } from "../types";
 import { restoreUnsentComposerDraft } from "../unsentComposerDraft";
@@ -119,6 +119,7 @@ type ChatQueueSnapshotLike = Parameters<
 export type GatewayConversationPaneHostContext = {
   api: GatewayWebSocketClient;
   registry: TranscriptStoreRegistry;
+  sidebarConversationsById: ReadonlyMap<string, SidebarConversation>;
   settings: AppSettings;
   hasModels: boolean;
   showUsage: boolean;
@@ -154,10 +155,13 @@ export type GatewayConversationPaneHostContext = {
   selectionForConversation: (conversationId: string) => SelectedModel | undefined;
   workdirForConversation: (conversationId: string) => string;
   isConversationBusy: (conversationId: string) => boolean;
+  /** /child in a pane: whether the pane's conversation can have a child, and opening one. */
+  canStartChildConversation?: (conversationId: string) => boolean;
+  startChildConversation?: (parentId: string) => void;
   sendChat: SendChatFn;
   cancelChat: (conversationId: string) => Promise<void> | void;
   materializeComposerDraftForSend: (
-    draft: MentionComposerDraft,
+    draft: MentionComposerDraft | null,
     files: PendingUploadedFile[],
     workdir: string,
     targetConversationId?: string,
@@ -165,6 +169,7 @@ export type GatewayConversationPaneHostContext = {
     text: string;
     uploadedFiles: PendingUploadedFile[];
     referencedConversations: ConversationMentionReference[];
+    referencedRoles: RoleMentionReference[];
   }>;
   /** 在途导入归属的会话 id:上传禁用/动画只作用在目标会话的 Pane 上。 */
   uploadingConversationId: string | null;
@@ -289,14 +294,10 @@ export function GatewayConversationPaneHost(props: GatewayConversationPaneHostPr
   const store = registry.get(conversationId);
 
   // ---- 数据层:独立流订阅 + 一次性尾窗水合 --------------------------------
-  // Primary 的流由页面级 useConversationChat 占用同一 store;背景 Pane 自己订
-  // 阅。isPrimary 翻转时 effect 重跑,保证「后订阅替换先订阅」后背景能把流接回。
+  // Primary 的流由页面级 useConversationChat 持有，背景 Pane 与祖先面板复用该会话的流。
   useEffect(() => {
     if (isDraft || isPrimary) return;
-    return api.subscribeConversationStream(conversationId, {
-      onSync: (result) => store.applySync(result),
-      onEvent: (event) => store.applyEvent(event),
-    });
+    return retainTranscriptStream(api, conversationId, store);
   }, [api, conversationId, isDraft, isPrimary, store]);
 
   const [hydrated, setHydrated] = useState(isDraft);
@@ -619,27 +620,21 @@ export function GatewayConversationPaneHost(props: GatewayConversationPaneHostPr
     void (async () => {
       try {
         const files = context.getPendingUploads(conversationId).slice();
-        let text: string;
-        let uploadedFiles: PendingUploadedFile[];
-        let referencedConversations = draft?.conversationMentions ?? [];
+        let materialized: Awaited<ReturnType<typeof context.materializeComposerDraftForSend>>;
         try {
-          const materialized = draft
-            ? await context.materializeComposerDraftForSend(
-                draft,
-                files,
-                workdirRef.current,
-                conversationId,
-              )
-            : { text: "", uploadedFiles: files, referencedConversations: [] };
-          text = materialized.text;
-          uploadedFiles = materialized.uploadedFiles;
-          referencedConversations = materialized.referencedConversations;
+          materialized = await context.materializeComposerDraftForSend(
+            draft,
+            files,
+            workdirRef.current,
+            conversationId,
+          );
         } catch (error) {
           context.notifyError(
             error instanceof Error ? error.message : t("chat.largePasteImportFailed"),
           );
           return;
         }
+        const { text, uploadedFiles, referencedConversations, referencedRoles } = materialized;
         if (!text && uploadedFiles.length === 0) return;
         composerRef.current?.clear();
         context.updatePendingUploads(conversationId, () => []);
@@ -657,6 +652,7 @@ export function GatewayConversationPaneHost(props: GatewayConversationPaneHostPr
             conversationId,
             uploadedFiles,
             referencedConversations,
+            referencedRoles,
             runtimeControls: paneRuntimeControls,
             ...(busy ? { queuePolicy: "append" as const, optimisticEcho: false } : {}),
           });
@@ -686,6 +682,7 @@ export function GatewayConversationPaneHost(props: GatewayConversationPaneHostPr
   const commandLatestRef = useRef({ context, paneRuntimeControls });
   commandLatestRef.current = { context, paneRuntimeControls };
   const commandApi = context.api;
+  const canStartChild = context.canStartChildConversation?.(conversationId) === true;
   const backgroundCommandHost = useMemo<ComposerCommandHost>(
     () =>
       createWebComposerCommandHost({
@@ -700,8 +697,11 @@ export function GatewayConversationPaneHost(props: GatewayConversationPaneHostPr
             runtimeControls,
             isBusy: () => commandLatestRef.current.context.isConversationBusy(conversationId),
           }),
+        startChildConversation: canStartChild
+          ? () => commandLatestRef.current.context.startChildConversation?.(conversationId)
+          : undefined,
       }),
-    [commandApi, conversationId, t],
+    [canStartChild, commandApi, conversationId, t],
   );
 
   // ---- 草稿:挂载恢复缓存,卸载(聚焦切换/关 Pane)写回缓存(桌面端口径) --
@@ -788,37 +788,13 @@ export function GatewayConversationPaneHost(props: GatewayConversationPaneHostPr
     () => selectLatestTaskProgress(transcript.rows),
     [transcript.rows],
   );
-  const pendingToolApprovals = useMemo(() => {
-    const result: RemoteToolApprovalItem[] = [];
-    for (const row of transcript.rows) {
-      if (row.kind !== "assistant") continue;
-      for (const round of row.rounds) {
-        for (const block of round.blocks) {
-          if (block.kind !== "tool") continue;
-          const { toolCall, toolResult } = block.item;
-          const pending = toolResult ? null : pendingToolApprovalFromToolCall(toolCall);
-          if (pending) result.push(pending);
-        }
-      }
-    }
-    return result;
-  }, [transcript.rows]);
-  // 审批决定显式携带本 Pane 的会话 id,绝不落到聚焦会话上。
-  const approvalBar =
-    pendingToolApprovals.length > 0 ? (
-      <ToolApprovalBar
-        pending={pendingToolApprovals}
-        workdir={workdir}
-        onDecide={(toolCallId, decision, options) =>
-          submitToolApprovalDecision(toolCallId, decision, conversationId, options)
-        }
-        onDecideAll={async (decision) => {
-          for (const item of pendingToolApprovals) {
-            await submitToolApprovalDecision(item.toolCallId, decision, conversationId);
-          }
-        }}
-      />
-    ) : null;
+  const { approvalBar } = useGatewayFamilyApprovals(
+    usePrimary ? "" : conversationId,
+    workdir,
+    context.sidebarConversationsById,
+    registry,
+    api,
+  );
 
   if (!hydrated && !isPrimary && rowCount === 0) {
     return (

@@ -1,5 +1,6 @@
 import type { Message, ToolCall, ToolResultMessage, Usage } from "@liveagent/app/lib/agentTypes";
 import type { SharedChatEntry } from "@liveagent/ui/contracts/chatEntry";
+import type { ChildReportRef } from "@liveagent/ui/lib/chat/childReports";
 import {
   getUserMessageAttachments,
   getUserMessageDisplayText,
@@ -12,6 +13,7 @@ import {
   toolResultMessageToText,
   type UiRound,
 } from "../../../lib/chat/messages/uiMessages";
+import { listPendingToolApprovalsForConversation } from "../../../lib/tools/toolApproval";
 import { buildGatewayToolCallPreviewArguments } from "../turns/gatewayToolPreview";
 
 export type GatewayRuntimeSnapshotState = "running" | "completed" | "failed" | "cancelled";
@@ -30,15 +32,17 @@ export type GatewayRuntimeSnapshotEntry = SharedChatEntry<
   ToolCall,
   ToolResultMessage,
   GatewayAssistantMeta,
-  { messageId: string; backgroundNotice?: boolean }
+  { messageId: string; backgroundNotice?: boolean; childReports?: ChildReportRef[] }
 >;
 
 export type GatewayRuntimeSnapshotInput = {
+  conversationId?: string;
   userMessage?: Message | null;
   liveTranscript: LiveTranscriptState;
 };
 
 export type GatewayFinalProjectionInput = {
+  conversationId?: string;
   state: ConversationViewState;
   userMessage: Message;
   runId: string;
@@ -107,6 +111,7 @@ function buildToolCallEntry(
   round: number | undefined,
   index: number,
   toolCall: ToolCall | undefined,
+  conversationId?: string,
 ): GatewayRuntimeSnapshotEntry {
   const normalized = normalizeToolCall(toolCall, `${prefix}-tool-${round ?? 0}-${index}`);
   // Snapshot entries must carry the same preview shape (truncated text +
@@ -114,7 +119,7 @@ function buildToolCallEntry(
   // order the two writers and never regress a streaming preview.
   const streamed = {
     ...normalized,
-    arguments: buildGatewayToolCallPreviewArguments(normalized),
+    arguments: buildGatewayToolCallPreviewArguments(normalized, conversationId),
   } as ToolCall;
   return {
     id: `${prefix}-tool-call-${round ?? 0}-${streamed.id}-${index}`,
@@ -148,6 +153,7 @@ function appendRoundEntries(
   entries: GatewayRuntimeSnapshotEntry[],
   round: UiRound,
   prefix: string,
+  conversationId?: string,
 ) {
   let textBuffer = "";
   let assistantIndex = 0;
@@ -200,7 +206,9 @@ function appendRoundEntries(
         block.item.toolCall,
         `${prefix}-tool-${round.round}-${toolIndex}`,
       );
-      entries.push(buildToolCallEntry(prefix, round.round, toolIndex, block.item.toolCall));
+      entries.push(
+        buildToolCallEntry(prefix, round.round, toolIndex, block.item.toolCall, conversationId),
+      );
       if (block.item.toolResult) {
         entries.push(
           buildToolResultEntry(prefix, round.round, toolIndex, toolCall, block.item.toolResult),
@@ -261,12 +269,35 @@ export function buildGatewayRuntimeSnapshotEntries(
   const liveRounds = input.liveTranscript.liveRounds;
   if (liveRounds.length > 0) {
     liveRounds.forEach((round, index) => {
-      appendRoundEntries(entries, round, `runtime-live-${index}`);
+      appendRoundEntries(entries, round, `runtime-live-${index}`, input.conversationId);
     });
-    return entries;
   }
 
-  if (input.liveTranscript.draftAssistantText) {
+  if (input.conversationId) {
+    const present = new Set(
+      entries.flatMap((entry) => (entry.kind === "tool_call" ? [entry.toolCall.id] : [])),
+    );
+    for (const pending of listPendingToolApprovalsForConversation(input.conversationId)) {
+      if (pending.sourceConversationId || present.has(pending.toolCallId)) continue;
+      const call: ToolCall = {
+        type: "toolCall",
+        id: pending.toolCallId,
+        name: pending.toolName,
+        arguments: {},
+      };
+      entries.push(
+        buildToolCallEntry(
+          "runtime-approval",
+          liveRounds.at(-1)?.round ?? 1,
+          0,
+          call,
+          input.conversationId,
+        ),
+      );
+    }
+  }
+
+  if (!liveRounds.length && input.liveTranscript.draftAssistantText) {
     entries.push({
       id: "runtime-draft-assistant",
       kind: "assistant",
@@ -318,6 +349,8 @@ export function buildGatewayFinalProjectionEntries(
         attachments: item.attachments,
         messageId,
         backgroundNotice: true,
+        // The WebUI validates these refs again before showing the reports.
+        ...(item.childReports ? { childReports: item.childReports } : {}),
       });
       continue;
     }
@@ -325,7 +358,12 @@ export function buildGatewayFinalProjectionEntries(
       continue;
     }
     for (const round of item.rounds) {
-      appendRoundEntries(entries, round, `run-${input.runId}-assistant-${assistantGroupIndex}`);
+      appendRoundEntries(
+        entries,
+        round,
+        `run-${input.runId}-assistant-${assistantGroupIndex}`,
+        input.conversationId,
+      );
       assistantGroupIndex += 1;
     }
   }

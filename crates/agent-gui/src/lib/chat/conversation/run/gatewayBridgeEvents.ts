@@ -3,6 +3,7 @@ import {
   type ConversationMentionReference,
   normalizeConversationMentionReferences,
 } from "@liveagent/ui/lib/chat/mentionReferences";
+import type { PersistRoleDraftPost } from "../../../kbrain/client";
 import type { ConversationViewState, HistoryMessageRef } from "../conversationState";
 import type { RetryAttemptRecord } from "../liveTranscriptStore";
 
@@ -27,6 +28,13 @@ type QueueUserMessageOptions = {
   // Structured references authorized by this user turn. Remote WebUI viewers
   // need the same metadata immediately instead of waiting for history enrich.
   referencedConversations?: readonly ConversationMentionReference[];
+  // namedRoles: the roles the run names; only their tokens show as role chips, so the list is
+  // sent empty too. droppedRoles: requested roles this window's table refused; the WebUI that
+  // asked says they did not apply.
+  roles?: {
+    namedRoles: readonly { id: string }[];
+    droppedRoles: readonly { id: string; name: string }[];
+  };
 };
 
 type GatewayBridgeSendResult = Promise<void> | void;
@@ -48,9 +56,23 @@ type GatewayBridgeEventControllerParams = {
   // Sees every error the turn reports, including ones the event stream does
   // not forward (reliable ingress drops error events).
   onError?: (message: string) => void;
+  afterRunAccepted?: () => Promise<void>;
+  persistRoleDraftPost?: PersistRoleDraftPost;
+  verifyRunLease?: () => Promise<void>;
+};
+
+/** A failed run's `error_detail` as the desktop holds it (camelCase once read). */
+type GatewayBridgeErrorDetail = {
+  kind: string;
+  upstreamStatus?: number;
+  providerMessage?: string;
+  stage?: string;
 };
 
 export type GatewayBridgeEventController = {
+  onRunAccepted?: () => void;
+  persistRoleDraftPost?: PersistRoleDraftPost;
+  verifyRunLease?: () => Promise<void>;
   queueEvent: (
     event: Record<string, unknown>,
     options?: QueueEventOptions,
@@ -70,7 +92,16 @@ export type GatewayBridgeEventController = {
     status: ManualCompactionTerminalStatus,
     message?: string,
   ) => void;
-  emitError: (message: string, conversationIdOverride?: string) => void;
+  /**
+   * `errorDetail` is the backend's classification of the failure (kind, upstream
+   * status, provider message, stage); remote clients show it on the live error
+   * row. Peers that predate it ignore the extra field.
+   */
+  emitError: (
+    message: string,
+    conversationIdOverride?: string,
+    errorDetail?: GatewayBridgeErrorDetail | null,
+  ) => void;
   close: () => Promise<void>;
   hasForwardedText: () => boolean;
   isClosed: () => boolean;
@@ -89,9 +120,16 @@ export function createGatewayBridgeEventController(
   let lastToolStatusIsCompaction = false;
   let lastRetryAttemptsKey = "[]";
 
+  // Even a title or tool status can bind a remote draft through reliable ingress.
+  let pendingEvents: Record<string, unknown>[] | null = params.afterRunAccepted ? [] : null;
+  let startNotification: Promise<void> | undefined;
   const queueEvent = (event: Record<string, unknown>, options?: QueueEventOptions) => {
     if (!params.enabled) return;
     if (streamClosed && !options?.allowAfterClose) return;
+    if (pendingEvents) {
+      if (!streamClosed) pendingEvents.push(event);
+      return;
+    }
     return params.sendEvent(params.requestId, event, { workerId: params.workerId });
   };
 
@@ -132,7 +170,25 @@ export function createGatewayBridgeEventController(
     });
   };
 
+  const afterRunAccepted = params.afterRunAccepted;
   return {
+    verifyRunLease: params.verifyRunLease,
+    persistRoleDraftPost: params.persistRoleDraftPost,
+    onRunAccepted: afterRunAccepted
+      ? () => {
+          if (!pendingEvents || streamClosed) return;
+          const events = pendingEvents;
+          pendingEvents = null;
+          startNotification = afterRunAccepted().catch((error) => {
+            console.warn("gateway start notification failed for an accepted run", error);
+          });
+          for (const event of events) {
+            void Promise.resolve(queueEvent(event)).catch((error) =>
+              console.warn("gateway event delivery failed", error),
+            );
+          }
+        }
+      : undefined,
     queueEvent,
     queueUserMessage(message: string, uploadedFiles = [], options?: QueueUserMessageOptions) {
       if (!message.trim() && uploadedFiles.length === 0) return;
@@ -148,6 +204,12 @@ export function createGatewayBridgeEventController(
           file && typeof file === "object" ? { ...(file as Record<string, unknown>) } : file,
         ),
         conversation_id: params.conversationId,
+        ...(options?.roles
+          ? { named_role_ids: options.roles.namedRoles.map((role) => role.id) }
+          : {}),
+        ...(options?.roles?.droppedRoles.length
+          ? { dropped_roles: options.roles.droppedRoles.map(({ id, name }) => ({ id, name })) }
+          : {}),
         ...(referencedConversations.length > 0
           ? {
               referenced_conversations: referencedConversations.map((reference) => ({
@@ -243,19 +305,27 @@ export function createGatewayBridgeEventController(
         });
       }
     },
-    emitError(message: string, conversationIdOverride?: string) {
+    emitError(
+      message: string,
+      conversationIdOverride?: string,
+      errorDetail?: GatewayBridgeErrorDetail | null,
+    ) {
       params.onError?.(message);
       queueEvent({
         type: "error",
         message,
+        ...(errorDetail?.kind ? { errorDetail: { ...errorDetail } } : {}),
         conversation_id:
           conversationIdOverride ?? params.resolveErrorConversationId?.() ?? params.conversationId,
       });
     },
     close() {
       streamClosed = true;
-      closePromise ??=
-        (params.enabled ? params.flushEvents?.(params.requestId) : undefined) ?? Promise.resolve();
+      if (pendingEvents) pendingEvents.length = 0;
+      closePromise ??= Promise.all([
+        startNotification,
+        params.enabled ? params.flushEvents?.(params.requestId) : undefined,
+      ]).then(() => undefined);
       return closePromise;
     },
     hasForwardedText() {

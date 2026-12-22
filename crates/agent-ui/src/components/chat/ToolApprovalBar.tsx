@@ -18,12 +18,14 @@ import { KbdShortcut } from "@liveagent/ui/components/ui/kbd";
 import { useLocale } from "@liveagent/ui/i18n/index";
 import { cn } from "@liveagent/ui/lib/shared/utils";
 import { useEffect, useId, useRef, useState } from "react";
+import type { StartSessionApprovalDetail } from "../../lib/chat/startSession";
 import type {
   ToolApprovalAnswerOptions,
   ToolApprovalPreview,
   ToolApprovalRememberScope,
 } from "../../lib/chat/toolApprovalArgs";
 import { workspaceRelativePath } from "../../lib/chat/workspaceRelativePath";
+import { StartSessionApprovalCard } from "./StartSessionApprovalCard";
 
 /** approve:本次放行;deny:本次拒绝;approve_session:请后端在本会话内记住这条授权范围。 */
 export type ToolApprovalDecision = "approve" | "deny" | "approve_session";
@@ -31,6 +33,10 @@ export type ToolApprovalDecision = "approve" | "deny" | "approve_session";
 export type ToolApprovalSubmitOutcome = { ok: boolean; message?: string };
 
 export type PendingApprovalItem = {
+  approvalId?: string;
+  sourceConversationId?: string;
+  sourceConversationTitle?: string;
+  sourceWorkdir?: string;
   toolCallId: string;
   toolName: string;
   /** 命令/参数摘要(Bash 显示命令等);空则只显示工具名。 */
@@ -50,6 +56,8 @@ export type PendingApprovalItem = {
   preview?: ToolApprovalPreview;
   /** 审批重新弹出的原因,如后端存不下记住的规则。 */
   notice?: string;
+  /** A StartSession suggestion: shown as its own card with three answers. */
+  detail?: StartSessionApprovalDetail;
 };
 
 function isEditableTarget(target: EventTarget | null) {
@@ -91,7 +99,7 @@ function useEarliestCountdown(active: boolean, deadlines: number[]) {
 
 export function ToolApprovalBar({
   pending,
-  onDecide,
+  onDecide: decideItem,
   onDecideAll,
   workdir,
 }: {
@@ -102,6 +110,7 @@ export function ToolApprovalBar({
     toolCallId: string,
     decision: ToolApprovalDecision,
     options?: ToolApprovalAnswerOptions,
+    item?: PendingApprovalItem,
   ) => Promise<ToolApprovalSubmitOutcome>;
   onDecideAll: (decision: "approve" | "deny") => Promise<void>;
 }) {
@@ -119,7 +128,10 @@ export function ToolApprovalBar({
     .filter((value): value is number => typeof value === "number");
   const remainingMs = useEarliestCountdown(pending.length > 0, deadlines);
   const submitting = submittingAction !== null;
-  const currentToolCallId = pending[0]?.toolCallId ?? "";
+  const first = pending[0];
+  const currentToolCallId = first
+    ? JSON.stringify([first.sourceConversationId, first.approvalId ?? first.toolCallId])
+    : "";
 
   useEffect(() => {
     if (!currentToolCallId) return;
@@ -153,9 +165,31 @@ export function ToolApprovalBar({
   if (pending.length === 0) return null;
 
   const current = pending[0];
+  const onDecide = (
+    id: string,
+    decision: ToolApprovalDecision,
+    options?: ToolApprovalAnswerOptions,
+  ) => decideItem(id, decision, options, current);
+  const source = current.sourceConversationTitle ? (
+    <p className="break-all px-4 pt-2 text-xs text-muted-foreground">
+      {t("chat.toolApproval.source").replace("{source}", current.sourceConversationTitle)}
+    </p>
+  ) : null;
+  if (current.detail?.kind === "start_session") {
+    return (
+      <StartSessionApprovalCard
+        key={currentToolCallId}
+        source={source}
+        toolCallId={current.toolCallId}
+        detail={current.detail}
+        pendingCount={pending.length}
+        onDecide={onDecide}
+      />
+    );
+  }
   const displayToolName =
     current.toolName.toLowerCase() === "bash" ? t("chat.toolApproval.terminal") : current.toolName;
-  const errorText = submissionError?.toolCallId === current.toolCallId ? submissionError.text : "";
+  const errorText = submissionError?.toolCallId === currentToolCallId ? submissionError.text : "";
   const offerSession = current.allowSession === true;
   // With rules to remember the card shows its own remember option; the menu keeps the
   // old session item only for backends without rules (Computer Use grants).
@@ -165,7 +199,10 @@ export function ToolApprovalBar({
   const hasMoreActions = offerLegacySession || pending.length > 1;
   const rememberScope = current.defaultScope ?? "session";
   const previewPath = current.preview?.path;
-  const displayPreviewPath = previewPath ? workspaceRelativePath(previewPath, workdir) : undefined;
+  const sourceWorkdir = current.sourceConversationTitle ? current.sourceWorkdir : workdir;
+  const displayPreviewPath = previewPath
+    ? workspaceRelativePath(previewPath, sourceWorkdir)
+    : undefined;
   // A Write/Edit summary is the file's path, which the preview already names.
   const summary =
     current.summary && current.summary.trim() !== previewPath?.trim() ? current.summary : "";
@@ -185,13 +222,13 @@ export function ToolApprovalBar({
       const outcome = await task();
       if (outcome && !outcome.ok) {
         setSubmissionError({
-          toolCallId: current.toolCallId,
+          toolCallId: currentToolCallId,
           text: outcome.message || t("chat.toolApproval.failed"),
         });
       }
     } catch (error) {
       setSubmissionError({
-        toolCallId: current.toolCallId,
+        toolCallId: currentToolCallId,
         text: error instanceof Error ? error.message : t("chat.toolApproval.failed"),
       });
     } finally {
@@ -264,6 +301,7 @@ export function ToolApprovalBar({
         "dark:shadow-ui-toolapprovalbar-19",
       )}
     >
+      {source}
       <div className="min-h-0 flex-auto overflow-hidden px-4 pt-3">
         <div className="flex min-w-0 items-center gap-2 text-muted-foreground">
           <Terminal className="size-3.5 shrink-0" />

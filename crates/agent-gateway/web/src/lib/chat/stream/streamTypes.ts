@@ -26,6 +26,12 @@ export type RunLifecycleEvent =
       status: RunFinishedStatus;
       error_code?: string;
       message?: string;
+      // K-brain's `error_detail` of a failed run ({kind, upstream_status,
+      // provider_message, stage}); a desktop error event relays `errorDetail`.
+      error_detail?: unknown;
+      errorDetail?: unknown;
+      // When the run ended (Unix ms); unchanged on replay. Older gateways omit it.
+      at?: number;
       reason?: string;
       title?: string;
       client_request_id?: string;
@@ -59,6 +65,8 @@ export type RunLifecycleEvent =
       content_complete: boolean;
       history_required?: boolean;
       sha256?: string;
+      // When the gateway took the projection in (Unix ms); unchanged on replay.
+      at?: number;
     };
 
 export type ConversationStreamEvent = (ChatEvent | RunLifecycleEvent) & {
@@ -119,7 +127,7 @@ export type ChatCommandUpdate = {
   runId: string;
   clientRequestId: string;
   conversationId: string | null;
-  phase: "bound" | "queued_in_gui" | "failed";
+  phase: "preparing" | "bound" | "queued_in_gui" | "failed";
   errorCode: string | null;
   message: string | null;
 };
@@ -236,7 +244,10 @@ export function normalizeCommandUpdate(raw: unknown): ChatCommandUpdate | null {
   const value = raw as Record<string, unknown>;
   const runId = readString(value.run_id).trim();
   const phase = readString(value.phase).trim();
-  if (!runId || (phase !== "bound" && phase !== "queued_in_gui" && phase !== "failed")) {
+  if (
+    !runId ||
+    (phase !== "preparing" && phase !== "bound" && phase !== "queued_in_gui" && phase !== "failed")
+  ) {
     return null;
   }
   return {
@@ -252,6 +263,12 @@ export function normalizeCommandUpdate(raw: unknown): ChatCommandUpdate | null {
 export function readEventSeq(event: ConversationStreamEvent): number {
   const seq = (event as { seq?: unknown }).seq;
   return typeof seq === "number" && Number.isFinite(seq) && seq > 0 ? Math.floor(seq) : 0;
+}
+
+/** The Gateway's own time for the event (Unix ms), when it stamped one. */
+export function readEventTime(event: ConversationStreamEvent): number | undefined {
+  const at = (event as { at?: unknown }).at;
+  return typeof at === "number" && Number.isFinite(at) && at > 0 ? Math.floor(at) : undefined;
 }
 
 export function readEventRunId(event: ConversationStreamEvent): string {
